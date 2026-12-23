@@ -1,0 +1,101 @@
+chars_per_segment = 20
+shuffle = false
+remove_spaces = true
+record_history = true
+mode = "Follow"
+scheme = "Wubi86"
+font_size = 28.0
+roots_font_size = 22.0
+bg = [
+    244,
+    247,
+    252,
+]
+compare_color = [
+    0,
+    0,
+    0,
+]
+input_color = [
+    0,
+    0,
+    0,
+]
+compare_bg = [
+    235,
+    236,
+    240,
+]
+input_bg = [
+    235,
+    236,
+    240,
+]
+wrong = [
+    255,
+    48,
+    48,
+]
+current_bg = [
+    255,
+    193,
+    37,
+]
+show_text = true
+text_color = [
+    0,
+    0,
+    0,
+]
+show_code = true
+code_color = [
+    80,
+    80,
+    80,
+]
+show_roots = true
+roots_color = [
+    32,
+    96,
+    192,
+]
+hint_card = "wubi86"
+roots_fallback = false
+compare_font = "msyh"
+input_font = "msyh"
+chars_per_line = 32
+compare_rows = 2
+input_rows = 1
+record_rows = 1
+always_on_top = false
+auto_rule_enabled = false
+cond_metric1 = "Speed"
+cond_value1 = 60.0
+cond_metric2 = "Corrections"
+cond_value2 = 0.0
+else_action = "Shuffle"
+symbol_mode = 0
+
+[[hint_cards]]
+key = "wubi86"
+name = "五笔86"
+spelling_path = "字根编码/wubi86_spelling.txt"
+font_path = "字根编码/文楷字根.ttf"
+font_family = "文楷字根"
+show = true
+
+[[hint_cards]]
+key = "wubi98"
+name = "五笔98"
+spelling_path = "字根编码/98wb_spelling.txt"
+font_path = "字根编码/文楷字根.ttf"
+font_family = "文楷字根"
+show = true
+
+[[hint_cards]]
+key = "wubi06"
+name = "五笔06"
+spelling_path = "字根编码/06wb_spelling.txt"
+font_path = "字根编码/文楷字根.ttf"
+font_family = "文楷字根"
+show = true

@@ -1,0 +1,49 @@
+[package]
+name = "typing-trainer"
+version = "0.1.0"
+edition = "2021"
+description = "离线中文跟打练习器（egui 版）"
+
+[[bin]]
+name = "TypingPractice"
+path = "src/main.rs"
+
+[dependencies]
+# eframe 关掉默认特性（默认带 wgpu + 内置字体，Windows 上白背几 MB）：
+#   glow         OpenGL 后端，比 wgpu 小得多；
+#   system_fonts 系统字体发现，中文/生僻字走系统字体回退；
+#   clipboard    复制成绩/文本要用。
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "system_fonts",
+    "clipboard",
+] }
+
+# Windows Raw Input（统计物理按键）+ 前台窗口过滤。
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+] }
+
+# 配置持久化。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+egui_extras = "0.38"
+egui_plot = "0.39"
+
+# 提示设置里的“浏览...”文件选择框。
+rfd = { version = "0.17.2", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
