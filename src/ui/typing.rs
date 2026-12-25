@@ -2063,8 +2063,11 @@ fn draw_resume_capsule(ui: &mut Ui, app: &mut TypingApp) {
     };
     ui.painter().galley(text_pos, galley, text_color);
     if resp.clicked() {
+        let ctx = ui.ctx().clone();
         app.resume_progress();
-        ui.ctx().request_repaint();
+        // 恢复的文章可能含扩展区汉字，字体按需补注册。
+        app.sync_fonts(&ctx);
+        ctx.request_repaint();
     }
 }
 

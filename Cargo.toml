@@ -1,6 +1,6 @@
 [package]
 name = "typing-trainer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "离线中文跟打练习器（egui 版）"
 
@@ -40,6 +40,9 @@ egui_plot = "0.39"
 
 # 提示设置里的“浏览...”文件选择框。
 rfd = { version = "0.17.2", default-features = false }
+
+# 字体文件内存映射：只有用到的字形页计入工作集，十几 MB 的中文字体不整份读进内存。
+memmap2 = "0.9"
 
 [profile.release]
 opt-level = "z"

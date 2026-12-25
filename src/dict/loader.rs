@@ -43,20 +43,82 @@ impl WubiScheme {
 }
 
 /// 码表一条记录。
-#[derive(Debug, Clone)]
+/// 紧凑存储：编码与字根都拼在码表共享的字符串缓冲里，这里只存区间，
+/// 每条 16 字节且不再各自做两次堆分配（三套码表共九万多条，能省下约二十 MB）。
+#[derive(Debug, Clone, Copy)]
 pub struct Entry {
-    #[allow(dead_code)]
-    pub character: char,
-    /// 字根序列（PUA 私用区字符，需字根字体渲染）。
-    pub roots: String,
-    pub code: String,
+    code_start: u32,
+    code_len: u32,
+    roots_start: u32,
+    roots_len: u32,
 }
 
 #[derive(Debug, Default)]
 pub struct WubiTable {
-    pub by_char: HashMap<char, Vec<Entry>>,
+    /// 每个字的条目是定长切片（构建期用 Vec，收尾时压紧），避免 Vec 容量冗余。
+    pub by_char: HashMap<char, Box<[Entry]>>,
+    /// 全部编码拼在一起（ASCII 小写）。
+    codes: String,
+    /// 全部字根串（PUA 字符）拼在一起。
+    roots: String,
     #[allow(dead_code)]
     pub entries: usize,
+}
+
+impl WubiTable {
+    /// 某条记录的编码。
+    pub fn code(&self, e: &Entry) -> &str {
+        let start = e.code_start as usize;
+        &self.codes[start..start + e.code_len as usize]
+    }
+
+    /// 某条记录的字根串。
+    pub fn roots(&self, e: &Entry) -> &str {
+        let start = e.roots_start as usize;
+        &self.roots[start..start + e.roots_len as usize]
+    }
+}
+
+/// 构建期缓冲：追加方便，建好后一次性收尾压成 `WubiTable`。
+#[derive(Debug, Default)]
+struct TableBuilder {
+    by_char: HashMap<char, Vec<Entry>>,
+    codes: String,
+    roots: String,
+    entries: usize,
+}
+
+impl TableBuilder {
+    fn push(&mut self, ch: char, roots: &str, code: &str) {
+        let entry = Entry {
+            code_start: self.codes.len() as u32,
+            code_len: code.len() as u32,
+            roots_start: self.roots.len() as u32,
+            roots_len: roots.len() as u32,
+        };
+        self.codes.push_str(code);
+        self.roots.push_str(roots);
+        self.by_char.entry(ch).or_default().push(entry);
+        self.entries += 1;
+    }
+
+    /// 收尾：条目改成定长 `Box<[Entry]>`、字符串缓冲与哈希表收缩到实际大小，
+    /// 去掉 Vec 增长留下的容量冗余和哈希表的空桶（九万多条可省下约 3MB）。
+    fn finish(mut self) -> WubiTable {
+        let mut by_char: HashMap<char, Box<[Entry]>> = HashMap::with_capacity(self.by_char.len());
+        for (ch, list) in self.by_char.drain() {
+            by_char.insert(ch, list.into_boxed_slice());
+        }
+        by_char.shrink_to_fit();
+        self.codes.shrink_to_fit();
+        self.roots.shrink_to_fit();
+        WubiTable {
+            by_char,
+            codes: self.codes,
+            roots: self.roots,
+            entries: self.entries,
+        }
+    }
 }
 
 /// 程序资源目录：优先 exe 同目录（发布时字根编码/文章/配置都跟着 exe 走），
@@ -101,32 +163,29 @@ pub fn resolve_path(raw: &str) -> PathBuf {
 }
 
 fn parse_wubi(text: &str) -> WubiTable {
-    let mut table = WubiTable::default();
+    let mut table = TableBuilder::default();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 3 {
-            continue;
-        }
-        let Some(character) = fields[0].trim().chars().next() else {
+        let mut fields = line.split('\t');
+        let Some(character) = fields.next().and_then(|f| f.trim().chars().next()) else {
             continue;
         };
-        let code = fields[2].trim().to_ascii_lowercase();
+        let Some(roots) = fields.next() else {
+            continue;
+        };
+        let Some(raw_code) = fields.next() else {
+            continue;
+        };
+        let code = raw_code.trim().to_ascii_lowercase();
         if code.is_empty() {
             continue;
         }
-        let entry = Entry {
-            character,
-            roots: fields[1].to_string(),
-            code,
-        };
-        table.by_char.entry(character).or_default().push(entry);
-        table.entries += 1;
+        table.push(character, roots, &code);
     }
-    table
+    table.finish()
 }
 
 fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
@@ -196,26 +255,27 @@ pub struct Hint {
 /// 全部字典数据。
 #[derive(Debug, Default)]
 pub struct Dict {
-    /// 按提示设置卡片的 key 存码表。
+    /// 按提示设置卡片的 key 存码表（只保留正在使用的那一套，三套同时驻留约 14MB）。
     tables: HashMap<String, WubiTable>,
     pinyin: HashMap<char, Vec<String>>,
 }
 
 impl Dict {
-    /// 按提示设置里的卡片列表加载码表（约 3MB，后台线程调用），另加载拼音表。
-    pub fn load(cards: &[HintCardCfg]) -> Self {
+    /// 加载当前在用的一套码表（约 1MB 文本，后台线程调用）与拼音表。
+    /// 三套码表结构与内容完全相同、只是编码不同，用到哪套才解析哪套，
+    /// 切换方案时由调用方重新加载。
+    pub fn load(cards: &[HintCardCfg], active_key: &str) -> Self {
         let mut dict = Dict::default();
-        for card in cards {
-            if card.spelling_path.trim().is_empty() {
-                continue;
-            }
-            let path = resolve_path(&card.spelling_path);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    dict.tables.insert(card.key.clone(), parse_wubi(&text));
-                }
-                Err(e) => {
-                    eprintln!("[dict] 读取 {} 失败: {}", path.display(), e);
+        if let Some(card) = cards.iter().find(|c| c.key == active_key) {
+            if !card.spelling_path.trim().is_empty() {
+                let path = resolve_path(&card.spelling_path);
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        dict.tables.insert(card.key.clone(), parse_wubi(&text));
+                    }
+                    Err(e) => {
+                        eprintln!("[dict] 读取 {} 失败: {}", path.display(), e);
+                    }
                 }
             }
         }
@@ -233,8 +293,8 @@ impl Dict {
         if let Some(table) = self.tables.get(card_key) {
             if let Some(entries) = table.by_char.get(&ch) {
                 if let Some(e) = entries.first() {
-                    hint.code = e.code.clone();
-                    hint.roots = e.roots.clone();
+                    hint.code = table.code(e).to_owned();
+                    hint.roots = table.roots(e).to_owned();
                 }
             }
         }
@@ -261,7 +321,7 @@ impl Dict {
         for ch in text.chars() {
             if let Some(entries) = table.by_char.get(&ch) {
                 if let Some(e) = entries.first() {
-                    total += e.code.len();
+                    total += table.code(e).len();
                     count += 1;
                 }
             }
@@ -291,8 +351,8 @@ mod tests {
         let table = parse_wubi(text);
         assert_eq!(table.entries, 1);
         let e = &table.by_char.get(&'工').unwrap()[0];
-        assert_eq!(e.code, "aaaa");
-        assert_eq!(e.roots, "aaaa根");
+        assert_eq!(table.code(e), "aaaa");
+        assert_eq!(table.roots(e), "aaaa根");
     }
 
     #[test]
@@ -311,23 +371,25 @@ mod tests {
     #[test]
     fn real_data_loads_and_schemes_differ() {
         let cards = crate::store::Config::default().hint_cards;
-        let dict = Dict::load(&cards);
+
+        // 只加载当前方案的一套码表，其余方案不驻留内存。
+        let dict = Dict::load(&cards, "wubi86");
         assert!(dict.is_ready(), "真实码表应成功加载");
+        assert!(dict.hint("wubi98", '为').is_none(), "未加载的方案不应有编码");
 
         // 同一字在三套五笔下编码不同（"为"：86=ylyi / 98=yeyi / 06=ytny）。
-        let wei86 = dict.hint("wubi86", '为').expect("86 应有'为'");
-        let wei98 = dict.hint("wubi98", '为').expect("98 应有'为'");
-        let wei06 = dict.hint("wubi06", '为').expect("06 应有'为'");
-        assert_eq!(wei86.code, "ylyi");
-        assert_eq!(wei98.code, "yeyi");
-        assert_eq!(wei06.code, "ytny");
+        for (key, code) in [("wubi86", "ylyi"), ("wubi98", "yeyi"), ("wubi06", "ytny")] {
+            let dict = Dict::load(&cards, key);
+            let hint = dict.hint(key, '为').unwrap_or_else(|| panic!("{key} 应有'为'"));
+            assert_eq!(hint.code, code, "{key} 的编码应正确");
 
-        // 字根串非空且为 PUA 区字符（U+E000 段），需字根字体渲染。
-        assert!(!wei86.roots.is_empty(), "字根串不应为空");
-        assert!(
-            wei86.roots.chars().any(|c| (0xE000..=0xE230).contains(&(c as u32))),
-            "字根串应含 PUA 字符"
-        );
+            // 字根串非空且为 PUA 区字符（U+E000 段），需字根字体渲染。
+            assert!(!hint.roots.is_empty(), "字根串不应为空");
+            assert!(
+                hint.roots.chars().any(|c| (0xE000..=0xE230).contains(&(c as u32))),
+                "字根串应含 PUA 字符"
+            );
+        }
 
         // 理论码长可计算（"字的"两字）。
         let len = dict.theoretical_code_length(WubiScheme::Wubi86, "字为");

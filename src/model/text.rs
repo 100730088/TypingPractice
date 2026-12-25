@@ -6,14 +6,41 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dict::loader::base_dir;
 
-/// 一篇文章。
+/// 一篇文章。正文按需读取：启动时只登记文件名，选中时才读正文，
+/// 避免把整个文集一次性读进内存。
 #[derive(Debug, Clone)]
 pub struct TextSource {
     /// 文章标题（文件主名，不带扩展名）。
     pub name: String,
     /// 文件名（带扩展名，用于成绩记录）。
     pub file_name: String,
-    pub content: String,
+    /// 文章文件路径（内置兜底文本为空，正文直接随结构体提供）。
+    pub path: PathBuf,
+    /// 已读取的正文（None 表示还没读过）。
+    content: Option<String>,
+}
+
+impl TextSource {
+    /// 已读取的正文（未读取时为 None，供按文本判断字体的逻辑使用）。
+    pub fn loaded_content(&self) -> Option<&str> {
+        self.content.as_deref()
+    }
+
+    /// 取出正文（不保留副本，选中后由编辑区独占；再次选中时按需重读）。
+    pub fn take_content(&mut self) -> Option<String> {
+        self.ensure_loaded();
+        self.content.take()
+    }
+
+    /// 按需读取正文（首次选中该文章时调用）；读取失败保持未加载。
+    pub fn ensure_loaded(&mut self) {
+        if self.content.is_some() || self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(text) = read_text_file(&self.path) {
+            self.content = Some(text.trim().to_owned());
+        }
+    }
 }
 
 /// 内置兜底文本（文章目录为空时保证可用）。
@@ -21,9 +48,13 @@ fn builtin_text() -> TextSource {
     TextSource {
         name: "示例短文".to_owned(),
         file_name: "示例短文".to_owned(),
-        content: "在工作或学习中遇到不开心的时候，不妨静下来好好想想，自己到底是对是错。\n\
+        path: PathBuf::new(),
+        content: Some(
+            "在工作或学习中遇到不开心的时候，不妨静下来好好想想，自己到底是对是错。\n\
             生活中不是你对别人好，别人就该对你好，你要明白这个道理。\n\
-            有时间的话，不妨到处走走，在雄伟的高山之间，放声大喊，一吐心中的阴郁。".to_owned(),
+            有时间的话，不妨到处走走，在雄伟的高山之间，放声大喊，一吐心中的阴郁。"
+                .to_owned(),
+        ),
     }
 }
 
@@ -40,7 +71,8 @@ pub fn texts_dir() -> PathBuf {
     base.join("文章")
 }
 
-/// 扫描 文章/*.txt，按文件名排序；读不到/为空时用内置文本兜底。
+/// 扫描 文章/*.txt，按文件名排序；只登记文件名/路径，正文选中时再读。
+/// 读不到/为空时用内置文本兜底。
 pub fn load_texts() -> Vec<TextSource> {
     let dir = texts_dir();
     let mut list = Vec::new();
@@ -51,23 +83,26 @@ pub fn load_texts() -> Vec<TextSource> {
             .collect();
         files.sort();
         for path in files {
-            if let Some(content) = read_text_file(&path) {
-                let content = content.trim().to_owned();
-                if content.is_empty() {
-                    continue;
-                }
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("未命名")
-                    .to_owned();
-                let file_name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("未命名.txt")
-                    .to_owned();
-                list.push(TextSource { name, file_name, content });
+            // 零字节文件不可能有正文，直接跳过（其余为空白的文件选中时自然为空）。
+            if fs::metadata(&path).map_or(true, |m| m.len() == 0) {
+                continue;
             }
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名")
+                .to_owned();
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名.txt")
+                .to_owned();
+            list.push(TextSource {
+                name,
+                file_name,
+                path,
+                content: None,
+            });
         }
     }
     if list.is_empty() {
@@ -253,7 +288,15 @@ mod tests {
         let texts = load_texts();
         let names: Vec<&str> = texts.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"二级简码"), "应遍历到 文章 目录: {names:?}");
-        let first = texts.iter().find(|t| t.name == "二级简码").unwrap();
-        assert!(first.content.starts_with("开屯"), "GBK 文本应正确解码: {}", &first.content[..first.content.chars().take(4).map(char::len_utf8).sum::<usize>()]);
+        let mut first = texts.into_iter().find(|t| t.name == "二级简码").unwrap();
+        // 启动扫描只登记文件名，正文要等选中时才读。
+        assert!(first.loaded_content().is_none(), "扫描阶段不应读取正文");
+        first.ensure_loaded();
+        let content = first.loaded_content().unwrap_or_default();
+        assert!(
+            content.starts_with("开屯"),
+            "GBK 文本应正确解码: {}",
+            &content[..content.chars().take(4).map(char::len_utf8).sum::<usize>()]
+        );
     }
 }

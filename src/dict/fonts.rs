@@ -6,9 +6,10 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
+use memmap2::Mmap;
 
 use super::loader::resolve_path;
-use crate::store::HintCardCfg;
+use crate::store::Config;
 
 /// 已注册的字根字体家族名（渲染字根前先确认家族存在，避免 egui 找不到家族 panic）。
 static ROOT_FAMILIES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -29,7 +30,7 @@ pub const FONT_CHOICES: &[FontChoice] = &[
     FontChoice { key: "dengxian", label: "等线", files: &["Deng.ttf"] },
 ];
 
-/// 实际注册成功的字体 key（文件缺失的候选不参与选择）。
+/// 实际注册成功的字体 key（只有当前在用的字体才会真正读入内存）。
 static REGISTERED: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
 
 /// 编码提示用的等宽字体是否注册成功（install 可重复执行，故用 Mutex 覆盖旧值）。
@@ -48,11 +49,13 @@ pub fn code_family() -> FontFamily {
     }
 }
 
-/// 系统里可用的候选字体。
+/// 系统里可用的候选字体（只检查字体文件是否存在，不读入内存，
+/// 真正加载在使用该字体时由 install 按需完成）。
 pub fn available_choices() -> Vec<&'static FontChoice> {
-    let guard = REGISTERED.get().and_then(|m| m.lock().ok());
-    let reg: &[&'static str] = guard.as_deref().map(Vec::as_slice).unwrap_or(&[]);
-    FONT_CHOICES.iter().filter(|c| reg.contains(&c.key)).collect()
+    FONT_CHOICES
+        .iter()
+        .filter(|c| has_system_font(c.files))
+        .collect()
 }
 
 /// 字体 key 对应的 egui FontFamily；未注册时退回默认比例字体。
@@ -83,46 +86,92 @@ pub fn roots_family(name: &str) -> FontFamily {
     }
 }
 
-/// 从 Windows 字体目录找第一个存在的字体文件。
-fn system_font(names: &[&str]) -> Option<Vec<u8>> {
+/// 把字体文件内存映射成 egui 的 FontData。
+/// 映射是只读的，且只有真正被解析 / 栅格化到的页才进入工作集，
+/// 十几 MB 的中文字体不再整份读进进程内存。
+fn mmap_font(path: &std::path::Path) -> Option<FontData> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: 只读映射；字体文件在本进程运行期间不会被本程序修改，
+    // 即使在 Windows 上被其它进程替换/删除，已建立的映射仍然有效。
+    let mmap = unsafe { Mmap::map(&file) }.ok()?;
+    Some(FontData::from_blob(Arc::new(mmap), 0))
+}
+
+/// 从系统字体目录找第一个可映射的字体文件。
+fn system_font_data(names: &[&str]) -> Option<FontData> {
     for name in names {
         let p = std::path::Path::new(name);
         if p.is_absolute() {
-            if let Ok(bytes) = std::fs::read(p) {
-                return Some(bytes);
+            if let Some(data) = mmap_font(p) {
+                return Some(data);
             }
         }
     }
-    let mut dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        dirs.push(std::path::Path::new(&local).join(r"Microsoft\Windows\Fonts"));
-    }
-    for dir in dirs {
+    for dir in system_font_dirs() {
         for name in names {
-            if let Ok(bytes) = std::fs::read(dir.join(name)) {
-                return Some(bytes);
+            let p = dir.join(name);
+            if p.is_file() {
+                if let Some(data) = mmap_font(&p) {
+                    return Some(data);
+                }
             }
         }
     }
     None
 }
 
+/// 系统字体目录列表（Windows 字体目录 + 用户自装字体目录）。
+fn system_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        dirs.push(std::path::Path::new(&local).join(r"Microsoft\Windows\Fonts"));
+    }
+    dirs
+}
+
+/// 判断候选字体文件是否存在（只做存在性检查，不读盘，用于填字体下拉列表）。
+fn has_system_font(names: &[&str]) -> bool {
+    for name in names {
+        let p = std::path::Path::new(name);
+        if p.is_absolute() && p.is_file() {
+            return true;
+        }
+    }
+    system_font_dirs()
+        .iter()
+        .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+}
+
 /// 注册字体到 egui 上下文：
 /// - 界面字体：微软雅黑（TTC 第 0 号字面）插到 Proportional / Monospace 首位；
+/// - 示例区 / 输入区当前选择的字体各注册为独立家族 `ui:<key>`；
 /// - 字根字体：按提示设置卡片里的字体路径 / 家族名注册为 `roots:<家族名>` 族，
 ///   字体链 [字根字体, 界面字体]；勾了“字根字体回退”再接扩展区兜底字体。
-/// 提示设置变更后会重新调用本函数刷新字体注册。
-pub fn install(ctx: &Context, cards: &[HintCardCfg], roots_fallback: bool) {
+///
+/// 每个中文字体文件都有十几 MB，只加载真正在用的那几个；
+/// `need_ext` 只在文本里出现 U+FFFF 以上扩展区汉字时由调用方置位。
+pub fn install(ctx: &Context, cfg: &Config, need_ext: bool) {
+    let cards = &cfg.hint_cards;
+    let roots_fallback = cfg.roots_fallback;
     let mut fd = FontDefinitions::default();
     fd.families.entry(FontFamily::Proportional).or_default();
     fd.families.entry(FontFamily::Monospace).or_default();
 
+    // 需要用到的界面字体：微软雅黑（基础字体链）+ 示例区 / 输入区选择的字体。
+    let mut wanted: Vec<&'static str> = vec!["msyh"];
+    for key in [&cfg.compare_font, &cfg.input_font] {
+        if let Some(c) = FONT_CHOICES.iter().find(|c| c.key == key.as_str()) {
+            if !wanted.contains(&c.key) {
+                wanted.push(c.key);
+            }
+        }
+    }
+
     // 界面字体：微软雅黑，找不到就留 egui 默认（不至于整片豆腐块）。
     let ui_key = "ui:msyh";
     let mut ui_font_key: Option<String> = None;
-    if let Some(bytes) = system_font(&["msyh.ttc", "msyh.ttf"]) {
-        fd.font_data
-            .insert(ui_key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+    if let Some(data) = system_font_data(&["msyh.ttc", "msyh.ttf"]) {
+        fd.font_data.insert(ui_key.to_owned(), Arc::new(data));
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(list) = fd.families.get_mut(&fam) {
                 list.insert(0, ui_key.to_owned());
@@ -132,34 +181,35 @@ pub fn install(ctx: &Context, cards: &[HintCardCfg], roots_fallback: bool) {
     }
 
     // CJK 扩展区兜底：微软雅黑不含 U+20000 以上汉字，挂宋体扩展族到链尾。
+    // 扩展区字体（simsunb.ttf）有 20MB 左右，只有真有扩展区汉字时才加载。
     let mut ext_keys: Vec<String> = Vec::new();
-    for ext in ["simsunb.ttf", "SimSun-ExtB.ttf", "SimsunExtG.ttf", "SimSun-ExtG.ttf"] {
-        let Some(bytes) = system_font(&[ext]) else {
-            continue;
-        };
-        let key = format!("ui:ext:{ext}");
-        if fd.font_data.contains_key(&key) {
-            continue;
-        }
-        fd.font_data
-            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
-        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
-            if let Some(list) = fd.families.get_mut(&fam) {
-                if !list.contains(&key) {
-                    list.push(key.clone());
+    if need_ext {
+        for ext in ["simsunb.ttf", "SimSun-ExtB.ttf", "SimsunExtG.ttf", "SimSun-ExtG.ttf"] {
+            let Some(data) = system_font_data(&[ext]) else {
+                continue;
+            };
+            let key = format!("ui:ext:{ext}");
+            if fd.font_data.contains_key(&key) {
+                continue;
+            }
+            fd.font_data.insert(key.clone(), Arc::new(data));
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                if let Some(list) = fd.families.get_mut(&fam) {
+                    if !list.contains(&key) {
+                        list.push(key.clone());
+                    }
                 }
             }
+            ext_keys.push(key);
         }
-        ext_keys.push(key);
     }
 
     // 编码提示用等宽字体：Consolas 单独注册为 `ui:mono` 家族，
     // 链尾接界面字体链，缺字（如汉字）仍由微软雅黑等补上。
     let mut mono_ok = false;
-    if let Some(bytes) = system_font(&["consola.ttf", "consola.ttc", "CascadiaMono.ttf"]) {
+    if let Some(data) = system_font_data(&["consola.ttf", "consola.ttc", "CascadiaMono.ttf"]) {
         let mono_key = "ui:mono:consolas";
-        fd.font_data
-            .insert(mono_key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fd.font_data.insert(mono_key.to_owned(), Arc::new(data));
         let mut chain = vec![mono_key.to_owned()];
         if let Some(list) = fd.families.get(&FontFamily::Proportional) {
             for k in list {
@@ -178,12 +228,14 @@ pub fn install(ctx: &Context, cards: &[HintCardCfg], roots_fallback: bool) {
     // 字体链 [所选字体, 默认比例链...]，缺字由微软雅黑 / 扩展区兜底。
     let mut registered: Vec<&'static str> = Vec::new();
     for choice in FONT_CHOICES {
+        if !wanted.contains(&choice.key) {
+            continue;
+        }
         let data_key = if choice.key == "msyh" && fd.font_data.contains_key(ui_key) {
             ui_key.to_owned()
-        } else if let Some(bytes) = system_font(choice.files) {
+        } else if let Some(data) = system_font_data(choice.files) {
             let key = format!("ui:font:{}", choice.key);
-            fd.font_data
-                .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+            fd.font_data.insert(key.clone(), Arc::new(data));
             key
         } else {
             continue;
@@ -215,13 +267,12 @@ pub fn install(ctx: &Context, cards: &[HintCardCfg], roots_fallback: bool) {
             continue;
         }
         let path = resolve_path(&card.font_path);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(data) = mmap_font(&path) else {
             eprintln!("[fonts] 字根字体读取失败: {}", path.display());
             continue;
         };
         let key = format!("roots:{family}");
-        fd.font_data
-            .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+        fd.font_data.insert(key.clone(), Arc::new(data));
         let mut chain = vec![key.clone()];
         if let Some(ui) = &ui_font_key {
             chain.push(ui.clone());

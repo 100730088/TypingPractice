@@ -8,7 +8,6 @@ use eframe::egui::{
 };
 
 use crate::app::TypingApp;
-use crate::dict::fonts;
 use crate::store::config::Rgb;
 use crate::store::{Config, HintCardCfg};
 
@@ -472,7 +471,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                 }
             }
             if fonts_changed {
-                fonts::install(&ctx, &app.cfg.hint_cards, app.cfg.roots_fallback);
+                app.reinstall_fonts(&ctx);
             }
             if dict_changed {
                 app.reload_dict();

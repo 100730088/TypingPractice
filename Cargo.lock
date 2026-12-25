@@ -2304,11 +2304,12 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "typing-trainer"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "eframe",
  "egui_extras",
  "egui_plot",
+ "memmap2",
  "rfd",
  "serde",
  "serde_json",

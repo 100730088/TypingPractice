@@ -114,9 +114,10 @@ impl PushState {
     pub fn select_item(&mut self, index: usize) {
         if index == 0 {
             self.load_clipboard();
-        } else if let Some(t) = self.articles.get(index - 1) {
+        } else if let Some(t) = self.articles.get_mut(index - 1) {
             self.selected = index;
-            self.text = t.content.clone();
+            // 正文选中时才读盘，并直接交给编辑区（不再另外保留一份副本）。
+            self.text = t.take_content().unwrap_or_default();
         }
     }
 
@@ -204,6 +205,10 @@ pub struct TypingApp {
     pub cfg: Config,
     pub dict: Option<Dict>,
     dict_rx: Option<Receiver<Dict>>,
+    /// 当前字典对应的码表 key（三套码表只加载正在用的那一套；空串表示没有可用方案）。
+    dict_key: String,
+    /// 正在后台加载的码表 key（避免每帧重复起线程）。
+    dict_loading: Option<String>,
 
     pub hook: KeyboardHook,
     pub keys: KeyStats,
@@ -276,6 +281,10 @@ pub struct TypingApp {
     /// 上一次生效的字根卡片配置（用于检测路径/字体改动后重载字典和字体）。
     pub hint_applied: Vec<crate::store::HintCardCfg>,
     pub hint_applied_fallback: bool,
+    /// 已注册到 egui 的示例区 / 输入区字体 key（未用到的字体不读入内存）。
+    pub fonts_applied: (String, String),
+    /// 是否已加载扩展区兜底字体（只有文本含 U+FFFF 以上汉字时才需要）。
+    pub ext_font_applied: bool,
     /// 界面设置变更后，下一帧按配置调整主窗口尺寸。
     pub resize_pending: bool,
     /// 启动后继续纠正窗口尺寸的剩余帧数（首帧会被上次保存的窗口尺寸覆盖）。
@@ -341,8 +350,6 @@ impl TypingApp {
         let mut cfg = Config::load();
         // 标题栏提示编码与发文窗口选择的方案保持一致。
         cfg.hint_card = cfg.scheme.key().to_owned();
-        // 注册字体（界面字体 + 提示设置里各卡片的字根字体）。
-        crate::dict::fonts::install(&cc.egui_ctx, &cfg.hint_cards, cfg.roots_fallback);
         // 浅色主题（仿原软件护眼风格）。
         let mut visuals = eframe::egui::Visuals::light();
         // 下拉菜单 / 弹出菜单（含标题栏右键菜单）背景色。
@@ -358,11 +365,16 @@ impl TypingApp {
 
         let texts = crate::model::text::load_texts();
 
-        // 字典后台加载，窗口先显示。
+        // 字典后台加载，窗口先显示（只加载当前方案的那一套码表）。
         let (tx, rx) = mpsc::channel();
         let cards = cfg.hint_cards.clone();
+        let dict_key = cfg
+            .effective_hint_card()
+            .map(|c| c.key.clone())
+            .unwrap_or_default();
+        let load_key = dict_key.clone();
         std::thread::spawn(move || {
-            let dict = Dict::load(&cards);
+            let dict = Dict::load(&cards, &load_key);
             let _ = tx.send(dict);
         });
 
@@ -387,6 +399,8 @@ impl TypingApp {
             cfg,
             dict: None,
             dict_rx: Some(rx),
+            dict_key: String::new(),
+            dict_loading: Some(dict_key),
             hook: KeyboardHook::new(),
             keys: KeyStats::default(),
             push,
@@ -423,6 +437,8 @@ impl TypingApp {
             show_hint_settings: false,
             hint_applied,
             hint_applied_fallback,
+            fonts_applied: (String::new(), String::new()),
+            ext_font_applied: false,
             resize_pending: true,
             startup_resize: 12,
             always_on_top,
@@ -458,7 +474,45 @@ impl TypingApp {
         if resume_last {
             app.resume_progress();
         }
+        // 按实际用到的字体注册（标题栏 / 菜单等界面文字依赖微软雅黑）。
+        app.reinstall_fonts(&cc.egui_ctx);
         app
+    }
+
+    /// 文本里是否有 U+FFFF 以上的扩展区汉字（决定要不要加载 20MB 左右的扩展区兜底字体）。
+    fn needs_ext_font(&self) -> bool {
+        let has_ext = |s: &str| s.chars().any(|c| (c as u32) > 0xFFFF);
+        has_ext(&self.push.text)
+            || has_ext(&self.typing_input)
+            || self.segments.iter().any(|s| has_ext(s))
+            || self
+                .push
+                .articles
+                .iter()
+                .filter_map(|t| t.loaded_content())
+                .any(has_ext)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.target.iter().any(|c| (*c as u32) > 0xFFFF))
+    }
+
+    /// 按当前配置与文本重新注册字体（字体选择变化 / 需要扩展区兜底时调用）。
+    pub fn reinstall_fonts(&mut self, ctx: &Context) {
+        let need_ext = self.needs_ext_font();
+        crate::dict::fonts::install(ctx, &self.cfg, need_ext);
+        self.fonts_applied = (self.cfg.compare_font.clone(), self.cfg.input_font.clone());
+        self.ext_font_applied = need_ext;
+    }
+
+    /// 字体选择或文本用字变化后才重装字体，避免每次设置变动都重读十几 MB 字库。
+    pub fn sync_fonts(&mut self, ctx: &Context) {
+        let changed = self.cfg.compare_font != self.fonts_applied.0
+            || self.cfg.input_font != self.fonts_applied.1
+            || self.needs_ext_font() != self.ext_font_applied;
+        if changed {
+            self.reinstall_fonts(ctx);
+        }
     }
 
     /// 自绘标题栏：左侧菜单按钮（下拉）/ 中间字根提示 / 右侧窗口按钮。
@@ -941,15 +995,38 @@ impl TypingApp {
         }
     }
 
-    /// 后台重新加载字典（提示设置的码表路径变更后调用）。
+    /// 后台重新加载字典（只加载当前在用的那一套码表；提示设置改路径、
+    /// 编码选择 / 发文五笔方案切换后调用）。
     pub fn reload_dict(&mut self) {
+        let key = self
+            .cfg
+            .effective_hint_card()
+            .map(|c| c.key.clone())
+            .unwrap_or_default();
         let cards = self.cfg.hint_cards.clone();
+        let load_key = key.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let dict = Dict::load(&cards);
+            let dict = Dict::load(&cards, &load_key);
             let _ = tx.send(dict);
         });
         self.dict_rx = Some(rx);
+        self.dict_loading = Some(key);
+    }
+
+    /// 码表跟随当前方案：方案变了才重新加载（三套码表不同时驻留内存）。
+    fn sync_dict(&mut self) {
+        if self.dict_loading.is_some() {
+            return;
+        }
+        let want = self
+            .cfg
+            .effective_hint_card()
+            .map(|c| c.key.as_str())
+            .unwrap_or("");
+        if want != self.dict_key {
+            self.reload_dict();
+        }
     }
 
     /// 重新计算当前段的理论码长（码表尚未加载完成时保持 0）。
@@ -973,6 +1050,7 @@ impl TypingApp {
             if let Ok(dict) = rx.try_recv() {
                 self.dict = Some(dict);
                 self.dict_rx = None;
+                self.dict_key = self.dict_loading.take().unwrap_or_default();
                 // 码表晚于会话加载完成：补算当前段的理论码长。
                 self.refresh_theory();
                 ctx.request_repaint();
@@ -1054,6 +1132,8 @@ impl TypingApp {
         self.cfg.mode = p.mode;
         self.push.scheme = p.scheme;
         self.cfg.scheme = p.scheme;
+        // 标题栏提示跟随恢复的方案，码表也据此换到对应的一套。
+        self.cfg.hint_card = self.push.scheme.key().to_owned();
         // 发文列表选中项：让状态栏标题与文章名保持上次的样子。
         if p.selected <= self.push.articles.len() {
             self.push.select_item(p.selected);
@@ -1658,6 +1738,8 @@ impl eframe::App for TypingApp {
 
         // ③ 检查后台数据到达；排空键盘 Raw Input 事件并执行物理热键。
         self.poll_background(&ctx);
+        // 编码选择 / 发文五笔方案切换后按需重新加载对应码表。
+        self.sync_dict();
         let raw_hotkeys = self.hook.drain(&mut self.keys);
         // 子窗口获得焦点时，物理 ESC 属于“关闭子窗口”，不能再触发主窗口的暂停/最小化。
         let root_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
@@ -1708,6 +1790,8 @@ impl eframe::App for TypingApp {
         }
         if let Some(kind) = self.push.start_requested.take() {
             if self.start_session(kind) {
+                // 选中的文章可能含扩展区汉字，字体按新文本补一次。
+                self.sync_fonts(&ctx);
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 ctx.request_repaint();
             }

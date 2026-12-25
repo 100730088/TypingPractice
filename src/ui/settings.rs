@@ -232,6 +232,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         }
 
         if changed {
+            app.sync_fonts(&ctx);
             app.resize_pending = true;
             ctx.request_repaint();
         }
