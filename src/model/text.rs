@@ -249,10 +249,10 @@ mod tests {
     }
 
     #[test]
-    fn loads_articles_from_releases_dir() {
+    fn loads_articles_from_article_dir() {
         let texts = load_texts();
         let names: Vec<&str> = texts.iter().map(|t| t.name.as_str()).collect();
-        assert!(names.contains(&"二级简码"), "应遍历到 Releases/文章: {names:?}");
+        assert!(names.contains(&"二级简码"), "应遍历到 文章 目录: {names:?}");
         let first = texts.iter().find(|t| t.name == "二级简码").unwrap();
         assert!(first.content.starts_with("开屯"), "GBK 文本应正确解码: {}", &first.content[..first.content.chars().take(4).map(char::len_utf8).sum::<usize>()]);
     }

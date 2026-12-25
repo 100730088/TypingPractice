@@ -3,9 +3,9 @@
 仿照「极速跟打器」核心闭环（**发文 → 打字 → 成绩**）用 Rust + egui 重写的离线版本。
 无联网功能：去掉了云跟打、排行榜、成绩上传、QQ 群载文、赛文等所有网络特性。
 
-- 语言/界面：Rust 2021 · eframe/egui 0.38（glow 后端，无 wgpu）
+- 语言/界面：Rust 2024 · eframe/egui 0.38（glow 后端，无 wgpu）
 - 平台：仅 Windows（依赖 Raw Input 与窗口过程接管）
-- 单文件绿色版：`TypingPractice.exe` + `config.toml` + `字根编码/` + `文章/`
+- 绿色免安装：`TypingPractice.exe` + `config.toml` + `字根编码/` + `文章/`
 
 ## 功能特性
 
@@ -26,8 +26,9 @@
   - **分栏**：上方示例框、下方输入框；
   - **覆盖**：只在示例框上输入，已输入正确字变蓝、错字上下两栏显示（上栏示例字、下栏实际输入），
     支持左右方向键在高亮位置间移动，输入长度不超过示例段长度。
-- 标题栏实时提示当前字的**五笔编码 + 字根拆分图 + 拼音**（字根用 `文楷字根.ttf` 渲染），
-  可在「提示设置」中开关与调整颜色，也可添加自定义码表卡片。
+- 标题栏实时提示当前字的**五笔编码 + 字根拆分图**（字根用 `文楷字根.ttf` 渲染），
+  拼音提示需自备拼音反查表（未随仓库提供）；可在「提示设置」中开关与调整颜色，
+  也可添加自定义码表卡片。
 - 计时从输入栏按下第一个键开始（IME 编码阶段也算），功能键与组合键不触发计时。
 - 10 秒无任何输入自动暂停；F10 或状态栏图标可开始/暂停。
 - 整段打完且有错字时自动暂停，标题栏提示「错字：X 个」，可按 `F3` 重打或 `回车` 乱序重打。
@@ -63,6 +64,8 @@
   写入 exe 同目录 `progress.toml`。
 - 下次启动时状态栏出现「继续上次进度」胶囊，点击即恢复练习状态（默认暂停），
   光标自动定位到已输入内容末尾。
+- 启动参数 `last`（`typing-trainer.exe last`，也支持 `-last` / `--last`）：
+  启动后自动继续上次进度，无需再点击胶囊。
 
 ## 快捷键
 
@@ -104,9 +107,10 @@
 | `字根编码/98wb_spelling.txt` | 五笔 98 拆字码表 |
 | `字根编码/06wb_spelling.txt` | 五笔 06 拆字码表 |
 | `字根编码/文楷字根.ttf` | 字根字体（PUA 字根图渲染） |
-| `字根编码/pinyin_map.txt` | 拼音反查表（缺失时仅不显示拼音提示） |
+| `字根编码/pinyin_map.txt` | 可选拼音反查表（未随仓库提供，缺失时只显示编码 / 字根） |
 | `文章/*.txt` | 练习文本，可自行添加 |
-| `data/` | 开发期码表源文件（与 `字根编码/` 内容一致） |
+
+仓库根目录的 `字根编码/` 与 `文章/` 是唯一资源源，发布时整体同步到 `Releases/`。
 
 码表格式与 WindInput_Dict 一致：
 
@@ -115,11 +119,13 @@
 拼音反查: U+XXXX: py1,py2  # 汉字
 ```
 
-程序按 exe 同目录查找资源；开发期 `cargo run` 时回退到 crate 根目录与 `Releases/`。
+程序优先按 exe 同目录查找资源；开发期 `cargo run` 时回退到 crate 根目录
+（`字根编码/`、`文章/`）与 `Releases/`。
 
 ## 构建与运行
 
-需要 Rust 工具链（已验证 `cargo 1.100.1` / `rustc 1.100.1`）与 Windows 环境。
+需要 Rust 工具链（已验证 `cargo 1.100.1` / `rustc 1.100.1`）与 Windows 环境；
+`Cargo.toml` 使用 edition 2024（需 rustc ≥ 1.85）。
 
 ```powershell
 # 直接运行
@@ -128,12 +134,15 @@ cargo run --release --manifest-path typing-trainer\Cargo.toml
 # 构建
 cargo build --release --manifest-path typing-trainer\Cargo.toml
 .\typing-trainer\target\release\TypingPractice.exe
+
+# 启动时自动继续上次进度
+.\typing-trainer\target\release\TypingPractice.exe last
 ```
 
 构建脚本 `build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 嵌入 exe 图标，
 没有则跳过，不影响编译。
 
-单元测试（49 项）：
+单元测试（50 项）：
 
 ```powershell
 cargo test --manifest-path typing-trainer\Cargo.toml
@@ -147,7 +156,7 @@ Releases/
 ├── config.toml          # 界面/提示/发文设置
 ├── progress.toml        # 上次练习进度（退出时自动生成）
 ├── history.jsonl        # 成绩记录（追加写入）
-├── 字根编码/            # 三套五笔码表、拼音反查表、文楷字根.ttf
+├── 字根编码/            # 三套五笔码表、文楷字根.ttf
 └── 文章/                # 练习文本
 ```
 
@@ -155,6 +164,21 @@ Releases/
 （如 `字根编码/wubi86_spelling.txt`）。主要配置项：每段字数、乱序、去空格、记录成绩、
 模式、输入模式、五笔方案、字体与字号、各区域颜色、每行字数、示例/输入/记录行数、
 换段条件、符号处理、置顶状态、提示卡片列表等。旧配置缺字段时按默认值补齐。
+
+## 仓库结构
+
+```
+typing-trainer/
+├── src/              # 源码（app / model / dict / input / store / ui）
+├── assets/           # 图标：app.ico、icon_256.rgba
+├── 字根编码/          # 三套五笔码表 + 文楷字根.ttf
+├── 文章/              # 练习文本 *.txt
+├── Releases/         # 绿色发布目录（.gitignore 忽略）
+├── build.rs          # 嵌入 exe 图标
+├── Cargo.toml        # edition 2024
+├── README.md
+└── LICENSE           # MIT
+```
 
 ## 源码结构
 
@@ -181,6 +205,11 @@ Releases/
 
 ## 说明
 
-- 目录 `极速跟打器/` 为原版软件的解包副本，仅作交互与视觉参考，不被本程序调用。
 - 界面全部自绘（标题栏、按钮、胶囊、表格），窗口尺寸按字体度量与内容动态计算。
 - 成绩与进度文件均为纯文本，可直接查看或删除；删除后即从空白状态开始。
+- 开发期在仓库根生成的 `config.toml` / `history.jsonl` / `progress.toml` 已加入 `.gitignore`，
+  不会被提交。
+
+## 许可证
+
+MIT License，Copyright (c) 2026 lyuchen，详见 [LICENSE](LICENSE)。

@@ -4,6 +4,6 @@ pub mod metrics;
 pub mod session;
 pub mod text;
 
-pub use metrics::{ConditionMetric, ElseAction, SessionMetrics};
+pub use metrics::{ConditionJoin, ConditionMetric, ElseAction, SessionMetrics};
 pub use session::{CharState, InputMode, Mode, Session};
 pub use text::TextSource;

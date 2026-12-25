@@ -1,7 +1,7 @@
 [package]
 name = "typing-trainer"
-version = "0.1.0"
-edition = "2021"
+version = "0.1.1"
+edition = "2024"
 description = "离线中文跟打练习器（egui 版）"
 
 [[bin]]

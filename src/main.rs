@@ -21,6 +21,10 @@ pub const APP_TITLE: &str = "TypingPractice";
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon_256.rgba");
 
 fn main() -> eframe::Result<()> {
+    // 启动参数 “last”：启动后自动继续上次进度。
+    let resume_last = std::env::args()
+        .skip(1)
+        .any(|a| a.trim_start_matches('-').eq_ignore_ascii_case("last"));
     let cfg = store::Config::load();
     let window_level = if cfg.always_on_top {
         eframe::egui::WindowLevel::AlwaysOnTop
@@ -50,6 +54,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(app::TypingApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::TypingApp::new(cc, resume_last)))),
     )
 }

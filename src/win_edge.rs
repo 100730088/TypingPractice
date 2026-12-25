@@ -27,7 +27,7 @@ static DONE: AtomicBool = AtomicBool::new(false);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[link(name = "user32")]
-extern "system" {
+unsafe extern "system" {
     fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
     fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;

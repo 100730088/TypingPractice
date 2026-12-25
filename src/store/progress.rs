@@ -68,11 +68,27 @@ impl Progress {
     pub fn save(&self) {
         match toml::to_string_pretty(self) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(progress_path(), text) {
+                // 每段打完都会写一次进度：先写临时文件再改名，
+                // 避免写到一半被中断留下半截 TOML 导致下次启动读不出进度。
+                let path = progress_path();
+                let tmp = path.with_extension("toml.tmp");
+                if let Err(e) =
+                    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path))
+                {
                     eprintln!("[progress] 写盘失败: {e}");
+                    let _ = std::fs::remove_file(&tmp);
                 }
             }
             Err(e) => eprintln!("[progress] 序列化失败: {e}"),
+        }
+    }
+
+    /// 删除进度文件（没有可继续的进度时调用），避免下次启动展示过期的“继续上次进度”。
+    pub fn clear() {
+        match std::fs::remove_file(progress_path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("[progress] 删除进度文件失败: {e}"),
         }
     }
 }

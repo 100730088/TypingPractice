@@ -173,18 +173,25 @@ impl Session {
         }
     }
 
-    /// 逐字比对状态。
-    pub fn char_states(&self) -> Vec<CharState> {
+    /// 逐字比对状态，同时返回（正确字数, 错误字数）。
+    /// 一次遍历同时得到状态表与统计，避免每帧对输入重复扫描。
+    pub fn char_states_with_counts(&self) -> (Vec<CharState>, (usize, usize)) {
         let mut states = Vec::with_capacity(self.target.len());
         let mut input = self.input.chars();
+        let mut correct = 0;
+        let mut wrong = 0;
         let mut exhausted = false;
         for target in &self.target {
             match input.next() {
-                Some(c) => states.push(if c == *target {
-                    CharState::Correct
-                } else {
-                    CharState::Wrong
-                }),
+                Some(c) => {
+                    if c == *target {
+                        correct += 1;
+                        states.push(CharState::Correct);
+                    } else {
+                        wrong += 1;
+                        states.push(CharState::Wrong);
+                    }
+                }
                 None => {
                     states.push(if exhausted {
                         CharState::Pending
@@ -195,7 +202,7 @@ impl Session {
                 }
             }
         }
-        states
+        (states, (correct, wrong))
     }
 
     /// 当前待输入字（用于字根提示）。输入已满返回 None。
@@ -286,11 +293,13 @@ mod tests {
     #[test]
     fn char_states_compare() {
         let mut s = Session::new("abc".into(), Mode::Follow, 1, 1);
-        assert_eq!(s.char_states()[0], CharState::Current);
+        assert_eq!(s.char_states_with_counts().0[0], CharState::Current);
         s.feed("aX".into());
-        assert_eq!(s.char_states()[0], CharState::Correct);
-        assert_eq!(s.char_states()[1], CharState::Wrong);
-        assert_eq!(s.char_states()[2], CharState::Current);
+        let (states, counts) = s.char_states_with_counts();
+        assert_eq!(states[0], CharState::Correct);
+        assert_eq!(states[1], CharState::Wrong);
+        assert_eq!(states[2], CharState::Current);
+        assert_eq!(counts, (1, 1));
         assert_eq!(s.current_char(), Some('c'));
     }
 
@@ -346,15 +355,17 @@ mod tests {
         let mut s = Session::new("abc".into(), Mode::Follow, 1, 1);
         // 未输入：第一个字为当前字，其余待输入。
         assert_eq!(
-            s.char_states(),
+            s.char_states_with_counts().0,
             vec![CharState::Current, CharState::Pending, CharState::Pending]
         );
         // 输入一个对、一个错：当前字顺延到最后一位。
         s.feed("ax".into());
+        let (states, counts) = s.char_states_with_counts();
         assert_eq!(
-            s.char_states(),
+            states,
             vec![CharState::Correct, CharState::Wrong, CharState::Current]
         );
+        assert_eq!(counts, (1, 1));
         assert_eq!(s.counts(), (1, 1));
         assert_eq!(s.correct_count(), 1);
         assert_eq!(s.wrong_count(), 1);

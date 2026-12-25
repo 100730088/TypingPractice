@@ -1,2 +1,7 @@
 /target
 /Releases
+
+# 开发期运行时生成的文件（发布版在 Releases/ 内另有副本）
+/config.toml
+/history.jsonl
+/progress.toml

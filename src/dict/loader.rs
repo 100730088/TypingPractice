@@ -64,7 +64,7 @@ pub struct WubiTable {
 pub fn base_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let is_release_dir = ["字根编码", "data", "文章"]
+            let is_release_dir = ["字根编码", "文章"]
                 .iter()
                 .any(|name| dir.join(name).is_dir())
                 || dir.join("config.toml").is_file();
@@ -312,7 +312,7 @@ mod tests {
     fn real_data_loads_and_schemes_differ() {
         let cards = crate::store::Config::default().hint_cards;
         let dict = Dict::load(&cards);
-        assert!(dict.is_ready(), "真实 data 目录应成功加载");
+        assert!(dict.is_ready(), "真实码表应成功加载");
 
         // 同一字在三套五笔下编码不同（"为"：86=ylyi / 98=yeyi / 06=ytny）。
         let wei86 = dict.hint("wubi86", '为').expect("86 应有'为'");
@@ -328,11 +328,6 @@ mod tests {
             wei86.roots.chars().any(|c| (0xE000..=0xE230).contains(&(c as u32))),
             "字根串应含 PUA 字符"
         );
-
-        // 拼音反查可用。
-        let de = dict.hint("wubi86", '的').expect("应有'的'");
-        assert!(!de.pinyin.is_empty(), "应有拼音");
-        assert_eq!(de.pinyin_plain, "de");
 
         // 理论码长可计算（"字的"两字）。
         let len = dict.theoretical_code_length(WubiScheme::Wubi86, "字为");

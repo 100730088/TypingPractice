@@ -9,7 +9,7 @@ use eframe::egui::{Align, Context, CornerRadius, Event, ImeEvent, Layout, Pos2, 
 use crate::dict::{Dict, WubiScheme};
 use crate::input::{Hotkey, KeyStats, KeyboardHook};
 use crate::model::{
-    ConditionMetric, ElseAction, InputMode, Mode, Session, SessionMetrics, TextSource,
+    ConditionJoin, ConditionMetric, ElseAction, InputMode, Mode, Session, SessionMetrics, TextSource,
 };
 use crate::store::history::HistoryRecord;
 use crate::store::Config;
@@ -50,8 +50,12 @@ pub struct PushState {
     pub symbol_mode: usize,
     /// 换段条件：是否开启（未开启时打完后无条件进入下一段）。
     pub auto_rule_enabled: bool,
+    /// “自动换段”前的单选框：未勾选时打完一段不做任何处理。
+    pub auto_advance: bool,
     pub cond_metric1: ConditionMetric,
     pub cond_value1: f64,
+    /// 两个条件之间的连接方式（或 / 且）。
+    pub cond_join: ConditionJoin,
     pub cond_metric2: ConditionMetric,
     pub cond_value2: f64,
     pub else_action: ElseAction,
@@ -62,6 +66,9 @@ pub struct PushState {
     /// 正文高亮匹配缓存：(源文本, 查询词, 匹配区间)，二者不变时复用，
     /// 避免每次重新排版都对全文做大小写折叠。
     pub match_cache: std::cell::RefCell<(String, String, Vec<(usize, usize)>)>,
+    /// 列表文本宽度缓存：(文章数量, 过滤词, 全部文件名最长宽度, 过滤后最长宽度)。
+    /// 每帧重排全部文件名开销大，只在文章列表或过滤词变化时重算。
+    list_width_cache: std::cell::RefCell<(usize, String, f32, f32)>,
     /// 点击“分段练习/练习全文”后置位，由 app 消费生成会话。
     pub start_requested: Option<StartKind>,
 }
@@ -80,14 +87,17 @@ impl PushState {
             scheme: cfg.scheme,
             symbol_mode: cfg.symbol_mode,
             auto_rule_enabled: cfg.auto_rule_enabled,
+            auto_advance: cfg.auto_advance,
             cond_metric1: cfg.cond_metric1,
             cond_value1: cfg.cond_value1,
+            cond_join: cfg.cond_join,
             cond_metric2: cfg.cond_metric2,
             cond_value2: cfg.cond_value2,
             else_action: cfg.else_action,
             list_filter: String::new(),
             content_filter: String::new(),
             match_cache: std::cell::RefCell::new((String::new(), String::new(), Vec::new())),
+            list_width_cache: std::cell::RefCell::new((usize::MAX, String::new(), 0.0, 0.0)),
             start_requested: None,
         };
         state.load_clipboard();
@@ -155,6 +165,28 @@ impl PushState {
         }
         self.load_clipboard();
     }
+
+    /// 列表文本宽度：返回（全部文件名最长宽度, 当前过滤词下最长宽度）。
+    /// 按（文章数量, 过滤词）缓存，避免每帧把全部文件名重新排版一遍。
+    pub fn list_widths(&self, ui: &egui::Ui, font: &egui::FontId, filter: &str) -> (f32, f32) {
+        let mut cache = self.list_width_cache.borrow_mut();
+        if cache.0 != self.articles.len() || cache.1 != filter {
+            let needle = filter.trim().to_lowercase();
+            let mut all = 0.0_f32;
+            let mut filtered = 0.0_f32;
+            for name in std::iter::once("剪切板")
+                .chain(self.articles.iter().map(|t| t.name.as_str()))
+            {
+                let w = crate::ui::chrome::text_width(ui, name, font);
+                all = all.max(w);
+                if needle.is_empty() || name.to_lowercase().contains(&needle) {
+                    filtered = filtered.max(w);
+                }
+            }
+            *cache = (self.articles.len(), filter.to_owned(), all, filtered);
+        }
+        (cache.2, cache.3)
+    }
 }
 
 /// 成绩记录（每完成一段追加一条，供底部记录表和成绩查询窗口展示）。
@@ -182,6 +214,9 @@ pub struct TypingApp {
     pub last_speed: f32,
     /// 最近一段完成时的完整指标。下一段尚未开始输入时状态栏胶囊的悬停明细沿用它。
     pub last_metrics: Option<SessionMetrics>,
+    /// 当前段的五笔理论码长均值。换段 / 码表加载完成时算一次，
+    /// 避免每帧把整段文字重新查一遍码表。
+    pub theory_code_length: f64,
     /// 当前发文的所有段。
     pub segments: Vec<String>,
     /// 当前段索引（0-based）。
@@ -302,7 +337,7 @@ pub struct TypingApp {
 }
 
 impl TypingApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, resume_last: bool) -> Self {
         let mut cfg = Config::load();
         // 标题栏提示编码与发文窗口选择的方案保持一致。
         cfg.hint_card = cfg.scheme.key().to_owned();
@@ -312,6 +347,8 @@ impl TypingApp {
         let mut visuals = eframe::egui::Visuals::light();
         // 下拉菜单 / 弹出菜单（含标题栏右键菜单）背景色。
         visuals.window_fill = egui::Color32::from_rgb(0xF0, 0xF1, 0xF5);
+        // 单选框未选中状态的底色统一为 #F4F4F4。
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xF4, 0xF4, 0xF4);
         cc.egui_ctx.set_visuals(visuals);
         // 全局滚动条统一使用 Thin 预设；悬停提示延迟 0.2s。
         cc.egui_ctx.all_styles_mut(|style| {
@@ -346,7 +383,7 @@ impl TypingApp {
         let hint_applied = cfg.hint_cards.clone();
         let hint_applied_fallback = cfg.roots_fallback;
 
-        Self {
+        let mut app = Self {
             cfg,
             dict: None,
             dict_rx: Some(rx),
@@ -356,6 +393,7 @@ impl TypingApp {
             session: Some(session),
             last_speed: 0.0,
             last_metrics: None,
+            theory_code_length: 0.0,
             segments,
             segment_index: 0,
             current_file: "快捷键介绍".to_owned(),
@@ -415,7 +453,12 @@ impl TypingApp {
             cleanup_records: Vec::new(),
             center_pending: true,
             center_wait_frames: 0,
+        };
+        // 启动参数 “last”：自动继续上次进度（等同点击状态栏的“继续上次进度”胶囊）。
+        if resume_last {
+            app.resume_progress();
         }
+        app
     }
 
     /// 自绘标题栏：左侧菜单按钮（下拉）/ 中间字根提示 / 右侧窗口按钮。
@@ -682,6 +725,7 @@ impl TypingApp {
             ui.ctx().request_repaint();
         }
         ui.separator();
+        let mut scheme_changed = false;
         ui.menu_button(format!("编码：{cur_hint_name}"), |ui| {
             if hint_options.is_empty() {
                 ui.label("（没有显示的码表）");
@@ -694,11 +738,16 @@ impl TypingApp {
                     if let Some(scheme) = WubiScheme::ALL.iter().find(|s| s.key() == key) {
                         cfg.scheme = *scheme;
                         *push_scheme = *scheme;
+                        scheme_changed = true;
                     }
                     ui.close();
                 }
             }
         });
+        // 编码方案换了，理论码长要按新方案重算（当前段指标表会用到）。
+        if scheme_changed {
+            self.refresh_theory();
+        }
     }
 
     /// 标题栏中央的字根提示：当前待打字的编码 / 字根图。
@@ -725,7 +774,6 @@ impl TypingApp {
                     base_font.clone(),
                     self.cfg.wrong.color(),
                 ),
-                (0.0, "个".to_owned(), base_font.clone(), gray),
                 (
                     8.0,
                     "F3".to_owned(),
@@ -735,33 +783,51 @@ impl TypingApp {
                 (0.0, "重打".to_owned(), base_font.clone(), gray),
                 (
                     8.0,
-                    "回车".to_owned(),
+                    "F4".to_owned(),
                     base_font.clone(),
                     crate::ui::chrome::ACCENT,
                 ),
-                (0.0, "乱序重打".to_owned(), base_font, gray),
+                (0.0, "换下段".to_owned(), base_font.clone(), gray),
+                (
+                    8.0,
+                    "F5".to_owned(),
+                    base_font.clone(),
+                    crate::ui::chrome::ACCENT,
+                ),
+                (0.0, "乱序".to_owned(), base_font, gray),
             ];
             self.draw_title_parts(ui, parts);
             return;
         }
-        // 本段已完成：标题栏显示“本段已完成”与本段速度。
+        // 本段已完成（未自动换段时停在本段）：提示重打 / 换下段 / 乱序热键。
         if session.finished {
-            let theory = self
-                .dict
-                .as_ref()
-                .map(|d| {
-                    d.theoretical_code_length(
-                        self.push.scheme,
-                        &session.target.iter().collect::<String>(),
-                    )
-                })
-                .unwrap_or(0.0);
-            let metrics = SessionMetrics::compute(session, &self.keys, theory);
-            ui.label(
-                eframe::egui::RichText::new(format!("本段已完成 速度{:.0}字/分", metrics.speed))
-                    .size(TITLE_HINT_FONT_SIZE)
-                    .color(egui::Color32::GRAY),
-            );
+            let base_font = egui::FontId::proportional(TITLE_HINT_FONT_SIZE);
+            let gray = egui::Color32::from_rgb(0x5D, 0x5D, 0x5D);
+            let parts: Vec<(f32, String, egui::FontId, egui::Color32)> = vec![
+                (0.0, "本段已完成".to_owned(), base_font.clone(), gray),
+                (
+                    8.0,
+                    "F3".to_owned(),
+                    base_font.clone(),
+                    crate::ui::chrome::ACCENT,
+                ),
+                (0.0, "重打".to_owned(), base_font.clone(), gray),
+                (
+                    8.0,
+                    "F4".to_owned(),
+                    base_font.clone(),
+                    crate::ui::chrome::ACCENT,
+                ),
+                (0.0, "换下段".to_owned(), base_font.clone(), gray),
+                (
+                    8.0,
+                    "F5".to_owned(),
+                    base_font.clone(),
+                    crate::ui::chrome::ACCENT,
+                ),
+                (0.0, "乱序".to_owned(), base_font, gray),
+            ];
+            self.draw_title_parts(ui, parts);
             return;
         }
         let Some(ch) = session.current_char() else {
@@ -886,12 +952,29 @@ impl TypingApp {
         self.dict_rx = Some(rx);
     }
 
+    /// 重新计算当前段的理论码长（码表尚未加载完成时保持 0）。
+    /// 只在换段 / 码表加载完成 / 编码方案变化时调用，渲染路径直接读缓存值。
+    fn refresh_theory(&mut self) {
+        let target: String = self
+            .session
+            .as_ref()
+            .map(|s| s.target.iter().collect())
+            .unwrap_or_default();
+        self.theory_code_length = self
+            .dict
+            .as_ref()
+            .map(|d| d.theoretical_code_length(self.push.scheme, &target))
+            .unwrap_or(0.0);
+    }
+
     /// 每帧检查后台数据到达。
     fn poll_background(&mut self, ctx: &Context) {
         if let Some(rx) = &self.dict_rx {
             if let Ok(dict) = rx.try_recv() {
                 self.dict = Some(dict);
                 self.dict_rx = None;
+                // 码表晚于会话加载完成：补算当前段的理论码长。
+                self.refresh_theory();
                 ctx.request_repaint();
             }
         }
@@ -933,8 +1016,10 @@ impl TypingApp {
         self.cfg.mode = self.push.mode;
         self.cfg.scheme = self.push.scheme;
         self.cfg.auto_rule_enabled = self.push.auto_rule_enabled;
+        self.cfg.auto_advance = self.push.auto_advance;
         self.cfg.cond_metric1 = self.push.cond_metric1;
         self.cfg.cond_value1 = self.push.cond_value1;
+        self.cfg.cond_join = self.push.cond_join;
         self.cfg.cond_metric2 = self.push.cond_metric2;
         self.cfg.cond_value2 = self.push.cond_value2;
         self.cfg.else_action = self.push.else_action;
@@ -1001,21 +1086,11 @@ impl TypingApp {
         self.resize_pending = true;
     }
 
-    /// 关闭程序时记录当前进度（欢迎段没动过则不用记录）。
-    fn save_progress(&self) {
+    /// 立即把当前进度写盘（每段打完调用一次，异常退出也能从下一段继续）。
+    fn write_progress(&self) {
         let Some(session) = &self.session else {
             return;
         };
-        // 已打完的段会自动换段，完成状态不写入进度。
-        if session.finished {
-            return;
-        }
-        if self.current_file == "快捷键介绍"
-            && session.input_count() == 0
-            && self.records.is_empty()
-        {
-            return;
-        }
         crate::store::progress::Progress {
             segments: self.segments.clone(),
             segment_index: self.segment_index,
@@ -1032,6 +1107,24 @@ impl TypingApp {
             key_corrections: self.keys.corrections,
         }
         .save();
+    }
+
+    /// 关闭程序时记录当前进度；没有可继续的内容时删掉旧进度文件，
+    /// 避免下次启动出现“已输入 0 字”的继续胶囊。
+    fn save_progress(&self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        // 已完成（会自动换段）或还没打任何字：没有可继续的进度。
+        // 但尚未消费的“继续上次进度”胶囊要保留磁盘上的进度，
+        // 否则启动后不点胶囊直接关闭会把上次的进度删掉。
+        if session.finished || (session.input_count() == 0 && self.records.is_empty()) {
+            if self.resume.is_none() {
+                crate::store::progress::Progress::clear();
+            }
+            return;
+        }
+        self.write_progress();
     }
 
     /// 开始当前段。
@@ -1063,6 +1156,8 @@ impl TypingApp {
         self.input_cursor = None;
         self.overlay_sel = None;
         self.finish_handled = false;
+        // 理论码长只与当前段文字 / 编码方案有关，换段时算一次即可。
+        self.refresh_theory();
     }
 
     /// 当前会话完成：记录成绩，按“换段条件”决定进入下一段或按“否则”处理当前段。
@@ -1071,23 +1166,8 @@ impl TypingApp {
         let Some(session) = &self.session else {
             return;
         };
-        // 整段打完但有错字：先暂停，标题栏提示错字数量与重打方式，
-        // 等用户按 F3 重打或回车乱序重打；此时不记成绩也不换段。
-        if session.wrong_count() > 0 {
-            if let Some(s) = self.session.as_mut() {
-                if !s.is_paused() {
-                    s.toggle_pause();
-                }
-            }
-            self.finish_handled = true;
-            return;
-        }
-        let theory = self
-            .dict
-            .as_ref()
-            .map(|d| d.theoretical_code_length(self.push.scheme, &session.target.iter().collect::<String>()))
-            .unwrap_or(0.0);
-        let metrics = SessionMetrics::compute(session, &self.keys, theory);
+        // 只有逐字全对时才会产生 Finish（有错字时会先暂停等待重打），直接记账。
+        let metrics = SessionMetrics::compute(session, &self.keys, self.theory_code_length);
         // 记住本段速度：进入下一段且尚未开始输入时，状态栏胶囊沿用它而不是显示 0。
         self.last_speed = metrics.speed as f32;
         self.last_metrics = Some(metrics.clone());
@@ -1101,14 +1181,16 @@ impl TypingApp {
                 eprintln!("[history] 写入 history.jsonl 失败: {}", e);
             }
         }
-        // 开启条件时：条件同时满足才换段，否则按“否则”动作处理当前段；
-        // 未开启时无条件进入下一段。
+        // 条件换段：按“或/且”合并两个条件决定是否换段；
+        // 自动换段：只有前面的单选框勾选才换段，未勾选时打完一段什么都不做。
         let advance = if self.push.auto_rule_enabled {
             let v1 = self.push.cond_metric1.value(&metrics);
             let v2 = self.push.cond_metric2.value(&metrics);
-            v1 >= self.push.cond_value1 && v2 <= self.push.cond_value2
+            self.push
+                .cond_join
+                .eval(v1 >= self.push.cond_value1, v2 <= self.push.cond_value2)
         } else {
-            true
+            self.push.auto_advance
         };
         let record = ScoreRecord {
             metrics,
@@ -1118,27 +1200,43 @@ impl TypingApp {
         self.records.push(record);
         self.finish_handled = true;
         if advance {
-            self.segment_index = if self.segment_index + 1 < self.segments.len() {
-                self.segment_index + 1
-            } else {
-                0
-            };
+            // 全部段打完回到第 1 段：没有可继续的内容，删掉进度文件，
+            // 避免下次启动出现“已输入 0 字”的空进度胶囊。
+            let was_last = self.segment_index + 1 >= self.segments.len();
+            self.segment_index = if was_last { 0 } else { self.segment_index + 1 };
             self.begin_segment();
+            // 每段打完立刻落一次进度：中途被关掉 / 崩溃后也能从下一段继续。
+            if was_last {
+                crate::store::progress::Progress::clear();
+            } else {
+                self.write_progress();
+            }
             return;
         }
-        match self.push.else_action {
-            ElseAction::Shuffle => {
-                if let Some(seg) = self.segments.get_mut(self.segment_index) {
-                    let mut chars: Vec<char> = seg.chars().collect();
-                    crate::model::text::shuffle(&mut chars);
-                    *seg = chars.into_iter().collect();
+        // 未换段时只有“条件换段”才按“否则”动作处理；“自动换段”未勾选单选框时什么都不做。
+        if self.push.auto_rule_enabled {
+            match self.push.else_action {
+                ElseAction::Shuffle => {
+                    if let Some(seg) = self.segments.get_mut(self.segment_index) {
+                        let mut chars: Vec<char> = seg.chars().collect();
+                        crate::model::text::shuffle(&mut chars);
+                        *seg = chars.into_iter().collect();
+                    }
+                    self.begin_segment();
+                    self.write_progress();
+                    return;
                 }
-                self.begin_segment();
+                ElseAction::Retry => {
+                    self.begin_segment();
+                    self.write_progress();
+                    return;
+                }
+                ElseAction::Ignore => {}
             }
-            ElseAction::Retry => {
-                self.begin_segment();
-            }
-            ElseAction::Ignore => {}
+        }
+        // 停在当前段不再继续：冻结计时，记录里的时间 / 速度保持在本段完成时的数值。
+        if let Some(session) = self.session.as_mut() {
+            session.stop();
         }
     }
 
@@ -1165,17 +1263,7 @@ impl TypingApp {
             return;
         };
         if session.input_count() > 0 {
-            let theory = self
-                .dict
-                .as_ref()
-                .map(|d| {
-                    d.theoretical_code_length(
-                        self.push.scheme,
-                        &session.target.iter().collect::<String>(),
-                    )
-                })
-                .unwrap_or(0.0);
-            let metrics = SessionMetrics::compute(session, &self.keys, theory);
+            let metrics = SessionMetrics::compute(session, &self.keys, self.theory_code_length);
             if self.push.record_history {
                 if let Err(e) = crate::store::history::append_record(
                     self.push.scheme,
@@ -1425,18 +1513,6 @@ impl TypingApp {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
                 }
             });
-        }
-
-        // 整段打完且有错字时（已暂停）：回车 = 乱序重打本段。
-        let error_prompt = self.session.as_ref().is_some_and(|s| {
-            s.mode != Mode::Free && s.input_count() >= s.target.len() && s.wrong_count() > 0
-        });
-        if root && error_prompt && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
-            });
-            self.shuffle_segment();
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
 
         // Raw Input 已注册时，物理按键事件稍后由同一个 apply_hotkey 执行；
@@ -1759,13 +1835,17 @@ fn menu_check(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
     resp.clicked()
 }
 
+/// 胶囊分段控件的内边距：选项文字左右留白 / 胶囊轨道内边距。
+pub(crate) const SEG_TEXT_PAD: f32 = 9.0;
+pub(crate) const SEG_PAD: f32 = 2.0;
+
 /// 菜单里的胶囊分段控件（两个选项）：灰底胶囊，选中项填强调色并显示白字。
 /// 返回被点击的选项下标。
-fn menu_segment(ui: &mut Ui, labels: [&str; 2], active: usize) -> Option<usize> {
+pub(crate) fn menu_segment(ui: &mut Ui, labels: [&str; 2], active: usize) -> Option<usize> {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let line_h = ui.fonts_mut(|f| f.row_height(&font)).max(1.0);
-    let pad = 2.0;
-    let text_pad = 9.0;
+    let pad = SEG_PAD;
+    let text_pad = SEG_TEXT_PAD;
     let widths = [
         crate::ui::chrome::text_width(ui, labels[0], &font) + 2.0 * text_pad,
         crate::ui::chrome::text_width(ui, labels[1], &font) + 2.0 * text_pad,

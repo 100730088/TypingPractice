@@ -66,6 +66,35 @@ impl ConditionMetric {
     }
 }
 
+/// 两个换段条件之间的连接方式（发文窗口“或/且”下拉框）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ConditionJoin {
+    /// 任一条件满足即可换段。
+    Or,
+    /// 两个条件同时满足才换段。
+    #[default]
+    And,
+}
+
+impl ConditionJoin {
+    pub const ALL: [Self; 2] = [Self::Or, Self::And];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Or => "或",
+            Self::And => "且",
+        }
+    }
+
+    /// 按连接方式合并两个条件是否成立。
+    pub fn eval(self, cond1: bool, cond2: bool) -> bool {
+        match self {
+            Self::Or => cond1 || cond2,
+            Self::And => cond1 && cond2,
+        }
+    }
+}
+
 /// 未达换段条件时对当前段的处理方式（“否则”下拉框）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ElseAction {
@@ -129,15 +158,29 @@ pub struct SessionMetrics {
 impl SessionMetrics {
     /// 从会话 + 按键统计 + 理论码长计算快照。
     pub fn compute(session: &Session, keys: &KeyStats, theory_code_length: f64) -> Self {
+        Self::compute_with(
+            session,
+            keys,
+            theory_code_length,
+            (session.correct_count(), session.wrong_count()),
+            session.input_count(),
+        )
+    }
+
+    /// 与 `compute` 相同，但复用调用方已遍历得到的结果：
+    /// `counts` 为（正确字数, 错误字数），`input_count` 为已输入字数。
+    /// 渲染路径每帧都要算指标，避免对同一份输入反复扫描。
+    pub fn compute_with(
+        session: &Session,
+        keys: &KeyStats,
+        theory_code_length: f64,
+        counts: (usize, usize),
+        input_count: usize,
+    ) -> Self {
         let seconds = session.elapsed().as_secs_f64();
-        let input_count = session.input_count();
         // 自由模式没有示例文本：字数与速度按已输入字数统计。
         let free = session.mode == Mode::Free;
-        let correct = if free {
-            input_count
-        } else {
-            session.correct_count()
-        };
+        let correct = if free { input_count } else { counts.0 };
         let char_count = if free {
             input_count
         } else {
@@ -180,7 +223,7 @@ impl SessionMetrics {
             seconds,
             char_count,
             correct_count: correct,
-            wrong_count: session.wrong_count(),
+            wrong_count: counts.1,
             keystroke_rate,
             code_length,
             theory_code_length,

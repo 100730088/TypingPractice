@@ -236,7 +236,8 @@ fn auto_pause_when_idle(app: &mut TypingApp, ctx: &Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
 }
 
-/// 是否会往输入栏里产生字符的按键：排除功能键、ESC 与 Ctrl/Alt/Win 组合键。
+/// 是否会往输入栏里产生字符的按键：排除功能键、ESC、方向/翻页/编辑类按键
+/// 以及 Ctrl/Alt/Win 组合键（翻看文本不算输入，不应开始或恢复计时）。
 fn is_typing_key(ev: &egui::Event) -> bool {
     match ev {
         egui::Event::Text(t) => !t.is_empty(),
@@ -248,6 +249,17 @@ fn is_typing_key(ev: &egui::Event) -> bool {
                 && !matches!(
                     key,
                     egui::Key::Escape
+                        | egui::Key::Tab
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight
+                        | egui::Key::PageUp
+                        | egui::Key::PageDown
+                        | egui::Key::Home
+                        | egui::Key::End
+                        | egui::Key::Insert
+                        | egui::Key::Delete
                         | egui::Key::F1
                         | egui::Key::F2
                         | egui::Key::F3
@@ -327,15 +339,15 @@ fn line_height_for(ctx: &Context, font_id: &FontId) -> f32 {
 }
 
 /// 框体内容宽度（不含 Frame 内边距）：每行字数 × 字号，保证每行能放下“每行字数”。
-fn box_content_width(cfg: &Config) -> f32 {
-    cfg.chars_per_line.max(1) as f32 * cfg.font_size + SCROLLBAR_SPACE
+fn box_content_width(chars_per_line: usize, font_size: f32) -> f32 {
+    chars_per_line.max(1) as f32 * font_size + SCROLLBAR_SPACE
 }
 
 /// 按当前界面设置计算主窗口应处于的尺寸（宽度随每行字数、高度随各框行数变化）。
 /// `record_collapsed` 为 true 时记录表收起，状态栏前的速度胶囊即为收起/展开按钮。
 pub(crate) fn desired_window_size(ctx: &Context, cfg: &Config, record_collapsed: bool) -> egui::Vec2 {
     // 主窗口宽度 = 示例框外宽 + 左右各 5px。
-    let width = box_content_width(cfg) + FRAME_OUTER_X + 2.0 * SIDE_PAD;
+    let width = box_content_width(cfg.chars_per_line, cfg.font_size) + FRAME_OUTER_X + 2.0 * SIDE_PAD;
 
     let compare_line_h = line_height_for(ctx, &compare_font_id(cfg));
     let input_line_h = line_height_for(ctx, &input_font_id(cfg));
@@ -487,27 +499,32 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
     let input_bg = app.cfg.input_bg.color();
     let wrong = app.cfg.wrong.color();
     let current_bg = app.cfg.current_bg.color();
-    let cfg = app.cfg.clone();
-    let compare_font = compare_font_id(&cfg);
-    let input_font = input_font_id(&cfg);
+    // 只取本帧真正用到的标量，避免整份 Config 深拷贝（其中含码表卡片的字符串）。
+    let font_size = app.cfg.font_size;
+    let chars_per_line = app.cfg.chars_per_line.max(1);
+    let compare_rows = app.cfg.compare_rows.max(1);
+    let input_rows = app.cfg.input_rows.max(1);
+    let input_mode = app.cfg.input_mode;
+    let compare_font = FontId::new(font_size, fonts::family(&app.cfg.compare_font));
+    let input_font = FontId::new(font_size, fonts::family(&app.cfg.input_font));
 
     // 内容区左右留白固定 SIDE_PAD（主窗口宽度按示例框外宽 + 左右各 5px 计算）。
     let pad = SIDE_PAD;
     // 框体内容宽度由“每行字数 × 字号”决定；窗口过窄时收缩以适配。
-    let content_w = box_content_width(&cfg)
+    let content_w = box_content_width(chars_per_line, font_size)
         .min((ui.available_width() - 2.0 * pad - FRAME_OUTER_X).max(1.0));
     ui.vertical(|ui| {
         ui.set_width(ui.available_width() - pad);
         ui.add_space(2.0);
 
         // 覆盖模式只显示示例框，直接在示例文字上输入；自由模式没有示例，仍按分栏处理。
-        let overlay = cfg.input_mode == InputMode::Overlay && view.mode != Mode::Free;
+        let overlay = input_mode == InputMode::Overlay && view.mode != Mode::Free;
         if overlay {
             ui.horizontal_top(|ui| {
                 ui.add_space(pad);
                 draw_overlay_area(
-                    ui, app, &view, &cfg, content_w, &compare_font, compare_color, wrong,
-                    current_bg, compare_bg, stroke,
+                    ui, app, &view, compare_rows, chars_per_line, content_w, &compare_font,
+                    compare_color, wrong, current_bg, compare_bg, stroke,
                 );
             });
         } else {
@@ -516,8 +533,8 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
                 ui.horizontal_top(|ui| {
                     ui.add_space(pad);
                     draw_compare_area(
-                        ui, app, &view, &cfg, content_w, &compare_font, compare_color, wrong,
-                        current_bg, compare_bg, stroke,
+                        ui, app, &view, compare_rows, chars_per_line, content_w, &compare_font,
+                        compare_color, wrong, current_bg, compare_bg, stroke,
                     );
                 });
 
@@ -527,8 +544,8 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
             ui.horizontal_top(|ui| {
                 ui.add_space(pad);
                 draw_typing_area(
-                    ui, app, &view, &cfg, content_w, &input_font, input_color, wrong, input_bg,
-                    stroke,
+                    ui, app, &view, input_rows, chars_per_line, content_w, &input_font, input_color,
+                    wrong, input_bg, stroke,
                 );
             });
         }
@@ -606,17 +623,18 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
 /// 从 app 提取渲染所需的全部只读数据。
 fn build_view(app: &TypingApp) -> Option<View> {
     let session = app.session.as_ref()?;
-    let theory = app
-        .dict
-        .as_ref()
-        .map(|d| {
-            d.theoretical_code_length(
-                app.push.scheme,
-                &session.target.iter().collect::<String>(),
-            )
-        })
-        .unwrap_or(0.0);
-    let metrics = SessionMetrics::compute(session, &app.keys, theory);
+    // 一次遍历同时得到逐字状态与正确/错误字数，指标计算不再重复扫描输入。
+    let (states, counts) = session.char_states_with_counts();
+    let input: Vec<char> = session.input.chars().collect();
+    let input_len = input.len();
+    // 理论码长在换段 / 码表加载完成时已算好，这里直接读缓存。
+    let metrics = SessionMetrics::compute_with(
+        session,
+        &app.keys,
+        app.theory_code_length,
+        counts,
+        input_len,
+    );
     // 打完一段进入下一段、本段尚未开始输入时，胶囊保留上一段速度而不是归 0。
     let speed = if session.has_started() {
         metrics.speed as f32
@@ -629,14 +647,15 @@ fn build_view(app: &TypingApp) -> Option<View> {
     } else {
         app.last_metrics.clone().unwrap_or(metrics)
     };
-    // 发文窗口的换段条件：开启且本段已开始输入时，实时判断当前指标是否已满足，
+    // 发文窗口的换段条件：开启且本段已开始输入时，按“或/且”实时判断当前指标是否已满足，
     // 满足时状态栏胶囊改为深蓝底。
     let cond_met = session.has_started()
         && app.push.auto_rule_enabled
-        && app.push.cond_metric1.value(&metrics) >= app.push.cond_value1
-        && app.push.cond_metric2.value(&metrics) <= app.push.cond_value2;
+        && app.push.cond_join.eval(
+            app.push.cond_metric1.value(&metrics) >= app.push.cond_value1,
+            app.push.cond_metric2.value(&metrics) <= app.push.cond_value2,
+        );
     let text_name = app.push.current_name();
-    let input_len = session.input.chars().count();
     // 覆盖模式下左右键把高亮移到已输入的字上（用于查看、删除错字），
     // 高亮位置从默认的“输入末尾”改为选中的字。
     let highlight = if app.cfg.input_mode == InputMode::Overlay {
@@ -646,11 +665,10 @@ fn build_view(app: &TypingApp) -> Option<View> {
     } else {
         input_len
     };
-    let states = session.char_states();
     // 高亮只移动底色，不改变字的颜色：错字仍为红色、正确字仍为蓝色。
     Some(View {
         target: session.target.clone(),
-        input: session.input.chars().collect(),
+        input,
         states,
         mode: session.mode,
         segment: session.segment,
@@ -674,7 +692,8 @@ fn draw_compare_area(
     ui: &mut Ui,
     app: &mut TypingApp,
     view: &View,
-    cfg: &Config,
+    compare_rows: usize,
+    chars_per_line: usize,
     content_w: f32,
     font_id: &FontId,
     compare_color: egui::Color32,
@@ -683,9 +702,9 @@ fn draw_compare_area(
     compare_bg: egui::Color32,
     stroke: Stroke,
 ) {
-    let visible_rows = cfg.compare_rows.max(1);
+    let visible_rows = compare_rows.max(1);
     let wrap_w = (content_w - SCROLLBAR_SPACE)
-        .min(cfg.chars_per_line.max(1) as f32 * font_id.size)
+        .min(chars_per_line.max(1) as f32 * font_id.size)
         .max(1.0);
     // 按像素取整并固定行高，各行高度完全一致，滚到底部时不会露出上一行残边。
     let line_h = line_height_for(ui.ctx(), font_id);
@@ -820,6 +839,32 @@ fn draw_compare_area(
     });
 }
 
+/// 把一段同色文字追加成一个 section；`run` 为空时什么也不做。
+/// 逐字 append 会为每个字建一个 section，这里按颜色合并连续字符，
+/// 一段文本通常只剩 3~4 个 section，排版与分配都小一个量级。
+fn push_run(
+    job: &mut egui::text::LayoutJob,
+    run: &mut String,
+    color: egui::Color32,
+    font: &FontId,
+    line_h: f32,
+) {
+    if run.is_empty() {
+        return;
+    }
+    job.append(
+        run,
+        0.0,
+        egui::text::TextFormat {
+            font_id: font.clone(),
+            color,
+            line_height: Some(line_h),
+            ..Default::default()
+        },
+    );
+    run.clear();
+}
+
 /// 对照区逐字 LayoutJob：正确/错误/当前字分别着色，当前字带底色。
 /// 底色由 `highlight` 指定（覆盖模式左右键移动高亮时只移动底色，不改变字色）。
 fn build_compare_job(
@@ -837,6 +882,8 @@ fn build_compare_job(
     let mut job = egui::text::LayoutJob::default();
     let font = font_id.clone();
     let blind = mode == Mode::Blind;
+    let mut run = String::new();
+    let mut run_color = compare_color;
 
     for (i, ch) in text.chars().enumerate() {
         let state = states.get(i).copied().unwrap_or(CharState::Pending);
@@ -869,13 +916,15 @@ fn build_compare_job(
                 }
             }
         };
-        let mut format = egui::text::TextFormat {
-            font_id: font.clone(),
-            color,
-            line_height: Some(line_h),
-            ..Default::default()
-        };
+        // 带底色的字单独成一个 section，前后同色文字各自合并。
         if i == highlight {
+            push_run(&mut job, &mut run, run_color, &font, line_h);
+            let mut format = egui::text::TextFormat {
+                font_id: font.clone(),
+                color,
+                line_height: Some(line_h),
+                ..Default::default()
+            };
             format.background = current_bg;
             format.background_corner_radius = egui::CornerRadius::same(4);
             // 底色框取的是字体的 ascent/descent，汉字墨迹比下伸空间更靠上，
@@ -886,9 +935,16 @@ fn build_compare_job(
                 top: 0,
                 bottom: -((font.size * 0.1).round() as i8),
             };
+            job.append(&display.to_string(), 0.0, format);
+            continue;
         }
-        job.append(&display.to_string(), 0.0, format);
+        if !run.is_empty() && color != run_color {
+            push_run(&mut job, &mut run, run_color, &font, line_h);
+        }
+        run_color = color;
+        run.push(display);
     }
+    push_run(&mut job, &mut run, run_color, &font, line_h);
     job.wrap.max_width = wrap_w;
     job.wrap.break_anywhere = true;
     job
@@ -934,7 +990,8 @@ fn draw_typing_area(
     ui: &mut Ui,
     app: &mut TypingApp,
     view: &View,
-    cfg: &Config,
+    input_rows: usize,
+    chars_per_line: usize,
     content_w: f32,
     font_id: &FontId,
     input_color: egui::Color32,
@@ -942,9 +999,9 @@ fn draw_typing_area(
     input_bg: egui::Color32,
     stroke: Stroke,
 ) {
-    let input_rows = cfg.input_rows.max(1);
+    let input_rows = input_rows.max(1);
     let wrap_w = (content_w - SCROLLBAR_SPACE)
-        .min(cfg.chars_per_line.max(1) as f32 * font_id.size)
+        .min(chars_per_line.max(1) as f32 * font_id.size)
         .max(1.0);
     let frame_stroke = if app.input_focused {
         Stroke::new(1.0, FOCUS_STROKE_COLOR)
@@ -1106,6 +1163,8 @@ fn build_input_job(
     let mut job = egui::text::LayoutJob::default();
     let font = font_id.clone();
     let free = mode == Mode::Free;
+    let mut run = String::new();
+    let mut run_color = input_color;
     for (i, ch) in text.chars().enumerate() {
         // 超出目标字数的多余输入（如最后一次上屏把整词带出来）同样标红。
         let color = if free {
@@ -1116,14 +1175,14 @@ fn build_input_job(
                 _ => wrong,
             }
         };
-        let format = egui::text::TextFormat {
-            font_id: font.clone(),
-            color,
-            line_height: Some(line_h),
-            ..Default::default()
-        };
-        job.append(&ch.to_string(), 0.0, format);
+        // 同色字符合并成一个 section，避免逐字 append。
+        if !run.is_empty() && color != run_color {
+            push_run(&mut job, &mut run, run_color, &font, line_h);
+        }
+        run_color = color;
+        run.push(ch);
     }
+    push_run(&mut job, &mut run, run_color, &font, line_h);
     job.wrap.max_width = wrap_w;
     job.wrap.break_anywhere = true;
     job
@@ -1137,7 +1196,8 @@ fn draw_overlay_area(
     ui: &mut Ui,
     app: &mut TypingApp,
     view: &View,
-    cfg: &Config,
+    compare_rows: usize,
+    chars_per_line: usize,
     content_w: f32,
     font_id: &FontId,
     compare_color: egui::Color32,
@@ -1146,9 +1206,9 @@ fn draw_overlay_area(
     compare_bg: egui::Color32,
     stroke: Stroke,
 ) {
-    let visible_rows = cfg.compare_rows.max(1);
+    let visible_rows = compare_rows.max(1);
     let wrap_w = (content_w - SCROLLBAR_SPACE)
-        .min(cfg.chars_per_line.max(1) as f32 * font_id.size)
+        .min(chars_per_line.max(1) as f32 * font_id.size)
         .max(1.0);
     let line_h = line_height_for(ui.ctx(), font_id);
     let viewport_h = line_h * visible_rows as f32;
@@ -1388,6 +1448,8 @@ fn build_overlay_job(
     let mut job = egui::text::LayoutJob::default();
     let font = font_id.clone();
     let blind = mode == Mode::Blind;
+    let mut run = String::new();
+    let mut run_color = compare_color;
 
     for (i, ch) in text.chars().enumerate() {
         let state = states.get(i).copied().unwrap_or(CharState::Pending);
@@ -1421,13 +1483,15 @@ fn build_overlay_job(
                 }
             }
         };
-        let mut format = egui::text::TextFormat {
-            font_id: font.clone(),
-            color,
-            line_height: Some(line_h),
-            ..Default::default()
-        };
+        // 带底色的字单独成一个 section，前后同色文字各自合并。
         if i == highlight {
+            push_run(&mut job, &mut run, run_color, &font, line_h);
+            let mut format = egui::text::TextFormat {
+                font_id: font.clone(),
+                color,
+                line_height: Some(line_h),
+                ..Default::default()
+            };
             format.background = current_bg;
             format.background_corner_radius = egui::CornerRadius::same(4);
             format.background_margin = egui::Margin {
@@ -1436,9 +1500,16 @@ fn build_overlay_job(
                 top: 0,
                 bottom: -((font.size * 0.1).round() as i8),
             };
+            job.append(&display.to_string(), 0.0, format);
+            continue;
         }
-        job.append(&display.to_string(), 0.0, format);
+        if !run.is_empty() && color != run_color {
+            push_run(&mut job, &mut run, run_color, &font, line_h);
+        }
+        run_color = color;
+        run.push(display);
     }
+    push_run(&mut job, &mut run, run_color, &font, line_h);
     job.wrap.max_width = wrap_w;
     job.wrap.break_anywhere = true;
     job
@@ -1527,7 +1598,7 @@ fn draw_wrong_cells(
         };
         let here = galley.pos_from_cursor(egui::text::CCursor::new(i));
         let next = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
-        let mut x0 = content_min.x + here.min.x;
+        let x0 = content_min.x + here.min.x;
         let mut x1 = content_min.x + next.min.x;
         // 换行符等没有可见字格（或跨度落在下一行）时，退回用光标位置 + 一个字宽，
         // 保证打错的字仍然显示出来，而不是留下一个空白格。
@@ -2384,7 +2455,55 @@ fn handle_navigation_shortcuts(app: &mut TypingApp, ctx: &Context) {
 mod tests {
     use eframe::egui;
 
-    use super::{clamp_input, is_code_dump, is_code_leak, removed_chars};
+    use super::{clamp_input, is_code_dump, is_code_leak, is_typing_key, removed_chars};
+
+    #[test]
+    fn typing_keys_exclude_navigation_and_function_keys() {
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // 真正会产生字符或编辑文字的按键仍算输入（开始/恢复计时）。
+        for k in [egui::Key::A, egui::Key::Space, egui::Key::Backspace, egui::Key::Enter] {
+            assert!(is_typing_key(&key(k)), "{k:?}");
+        }
+        // 方向键 / 翻页 / 行首尾 / 删除 / Tab / 功能键只是浏览，不算输入。
+        for k in [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::PageUp,
+            egui::Key::PageDown,
+            egui::Key::Home,
+            egui::Key::End,
+            egui::Key::Insert,
+            egui::Key::Delete,
+            egui::Key::Tab,
+            egui::Key::Escape,
+            egui::Key::F3,
+            egui::Key::F10,
+        ] {
+            assert!(!is_typing_key(&key(k)), "{k:?}");
+        }
+        // Ctrl/Alt 组合键也不触发计时。
+        assert!(!is_typing_key(&egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }));
+        // 文本与输入法事件照常算输入。
+        assert!(is_typing_key(&egui::Event::Text("a".to_owned())));
+        assert!(!is_typing_key(&egui::Event::Text(String::new())));
+        assert!(is_typing_key(&egui::Event::Ime(egui::ImeEvent::Commit(
+            "w".to_owned()
+        ))));
+    }
 
     #[test]
     fn clamp_input_truncates_extra_chars() {

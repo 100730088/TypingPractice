@@ -349,6 +349,16 @@ fn column_widths(ui: &Ui, records: &[&HistoryRecord], m: &Metrics) -> Vec<f32> {
         .collect()
 }
 
+/// 当前视图 / 数据下窗口应有的尺寸。
+/// 只在真正要设置窗口尺寸时调用，避免每帧把全部记录重新排版一遍算列宽。
+fn window_size(ui: &Ui, app: &TypingApp, m: &Metrics) -> Vec2 {
+    if app.history_view == HistoryView::Chart {
+        chart_desired_size(ui, m)
+    } else {
+        desired_size(ui, &app.history_records, m)
+    }
+}
+
 /// 由内容计算窗口尺寸：宽度取列宽总和，高度取可见行数，均受屏幕尺寸限制。
 fn desired_size(ui: &Ui, records: &[HistoryRecord], m: &Metrics) -> Vec2 {
     let refs: Vec<&HistoryRecord> = records.iter().collect();
@@ -637,11 +647,15 @@ fn add_resize_handles(ui: &mut Ui, full: Rect) {
 /// 复选框筛选弹窗：表格表头与图表工具栏共用同一份筛选状态。
 fn show_filter_popup(
     resp: egui::Response,
-    values: &[String],
+    records: &[HistoryRecord],
+    idx: usize,
     allowed: &mut Option<Vec<String>>,
     m: &Metrics,
 ) {
+    let col = &COLUMNS[idx];
     egui::Popup::menu(&resp).show(|ui| {
+        // 去重值只在弹窗真正打开时统计，避免每帧遍历全部记录。
+        let values = distinct_values(col, records);
         let max_vw = values
             .iter()
             .map(|s| text_width(ui, s, &m.font))
@@ -651,7 +665,7 @@ fn show_filter_popup(
             *allowed = None;
         }
         ui.separator();
-        for value in values {
+        for value in &values {
             let mut checked = match &*allowed {
                 None => true,
                 Some(set) => set.contains(value),
@@ -710,15 +724,10 @@ fn show_date_range_popup(resp: egui::Response, from: &mut String, to: &mut Strin
 }
 
 /// 工具栏筛选按钮文字：直接反映当前筛选状态。
-fn filter_button_label(
-    idx: usize,
-    filters: &[Option<Vec<String>>],
-    distinct: &[Vec<String>],
-) -> String {
+fn filter_button_label(idx: usize, filters: &[Option<Vec<String>>]) -> String {
     let title = COLUMNS[idx].title;
     match &filters[idx] {
         None => format!("{title}：全部"),
-        Some(set) if set.len() == distinct[idx].len() => format!("{title}：全部"),
         Some(set) if set.len() == 1 => format!("{title}：{}", set[0]),
         Some(set) => format!("{title}：{}项", set.len()),
     }
@@ -741,7 +750,7 @@ fn draw_chart_toolbar(
     y_metric: &mut YMetric,
     chart_kind: &mut ChartKind,
     filters: &mut [Option<Vec<String>>],
-    distinct: &[Vec<String>],
+    records: &[HistoryRecord],
     date_from: &mut String,
     date_to: &mut String,
     m: &Metrics,
@@ -766,10 +775,10 @@ fn draw_chart_toolbar(
             });
 
         for &idx in FILTER_COLS {
-            let label = filter_button_label(idx, filters, distinct);
+            let label = filter_button_label(idx, filters);
             let w = text_width(ui, &label, &m.font) + 2.0 * m.button_pad.x;
             let resp = ui.add_sized(Vec2::new(w, m.row_h), egui::Button::new(label));
-            show_filter_popup(resp, &distinct[idx], &mut filters[idx], m);
+            show_filter_popup(resp, records, idx, &mut filters[idx], m);
         }
 
         // 日期区间筛选放在“方案 / 文件”右侧。
@@ -1086,11 +1095,6 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         app.handle_hotkeys(&vctx);
         let mut close_requested = esc_close || vctx.input(|i| i.viewport().close_requested());
         let m = Metrics::from_ui(ui);
-        let desired = if app.history_view == HistoryView::Chart {
-            chart_desired_size(ui, &m)
-        } else {
-            desired_size(ui, &app.history_records, &m)
-        };
         ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
         // 滚动条配色：滑块 #BFC1C9、背景 #E0E0E5。
         ui.visuals_mut().widgets.inactive.bg_fill = SCROLL_HANDLE;
@@ -1123,23 +1127,13 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
             app.history_filters.clear();
             app.history_page = 0;
             app.history_size_set = false;
-            let new_size = if app.history_view == HistoryView::Chart {
-                chart_desired_size(ui, &m)
-            } else {
-                desired_size(ui, &app.history_records, &m)
-            };
-            vctx.send_viewport_cmd(ViewportCommand::InnerSize(new_size));
+            vctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(ui, app, &m)));
         }
         if let Some(view) = bar.view_clicked {
             if view != app.history_view {
                 app.history_view = view;
-                let new_size = if app.history_view == HistoryView::Chart {
-                    chart_desired_size(ui, &m)
-                } else {
-                    desired_size(ui, &app.history_records, &m)
-                };
                 app.history_size_set = false;
-                vctx.send_viewport_cmd(ViewportCommand::InnerSize(new_size));
+                vctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(ui, app, &m)));
             }
         }
         // 清理早于选定日期的记录：以文件中的全部记录统计条数，日期默认留空待选。
@@ -1153,7 +1147,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         // 清理完成后按剩余记录数重设窗口尺寸（统计行高随行数变化）。
         if app.history_resize_pending {
             app.history_resize_pending = false;
-            vctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
+            vctx.send_viewport_cmd(ViewportCommand::InnerSize(window_size(ui, app, &m)));
         }
         close_requested |= bar.close_requested;
 
@@ -1180,14 +1174,10 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         };
         body.spacing_mut().item_spacing = egui::vec2(m.gap, row_gap);
 
-        // 筛选状态长度对齐，并收集各列可选值（基于全部记录）。
+        // 筛选状态长度对齐（各列可选值只在筛选弹窗打开时才统计）。
         if app.history_filters.len() < COLUMNS.len() {
             app.history_filters.resize(COLUMNS.len(), None);
         }
-        let distinct: Vec<Vec<String>> = COLUMNS
-            .iter()
-            .map(|c| distinct_values(c, &app.history_records))
-            .collect();
 
         let mut sort_col = app.history_sort_col;
         let mut sort_asc = app.history_sort_asc;
@@ -1195,7 +1185,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         // 先算出行数据：图表视图的统计卡片行要画在工具栏上方。
         let date_from = app.history_date_from.trim().to_owned();
         let date_to = app.history_date_to.trim().to_owned();
-        let mut rows: Vec<&HistoryRecord> = app.history_records.iter().filter(|r| {
+        let filtered: Vec<&HistoryRecord> = app.history_records.iter().filter(|r| {
             let date = date_key(&r.time);
             (date_from.is_empty() || date >= date_from.as_str())
                 && (date_to.is_empty() || date <= date_to.as_str())
@@ -1204,11 +1194,18 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                     Some(allowed) => allowed.contains(&(COLUMNS[idx].value)(r, 0).display()),
                 })
         }).collect();
+        // 排序键每条记录只取一次，避免比较时反复格式化（文本列会克隆整串时间）。
         let sort_def = COLUMNS.get(sort_col).unwrap_or(&COLUMNS[0]);
-        rows.sort_by(|a, b| {
-            let ord = (sort_def.value)(a, 0).compare(&(sort_def.value)(b, 0));
+        let mut keyed: Vec<(usize, Cell)> = filtered
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, (sort_def.value)(r, 0)))
+            .collect();
+        keyed.sort_by(|a, b| {
+            let ord = a.1.compare(&b.1);
             if sort_asc { ord } else { ord.reverse() }
         });
+        let rows: Vec<&HistoryRecord> = keyed.into_iter().map(|(i, _)| filtered[i]).collect();
 
         // 图表视图：统计卡片行在上，Y轴 / 类型 / 筛选工具栏在下。
         if app.history_view == HistoryView::Chart && !rows.is_empty() {
@@ -1218,7 +1215,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                 &mut app.history_y_metric,
                 &mut app.history_chart_kind,
                 &mut app.history_filters,
-                &distinct,
+                &app.history_records,
                 &mut app.history_date_from,
                 &mut app.history_date_to,
                 &m,
@@ -1310,7 +1307,8 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                                         );
                                         show_filter_popup(
                                             fresp,
-                                            &distinct[idx],
+                                            &app.history_records,
+                                            idx,
                                             &mut filters[idx],
                                             &m,
                                         );
@@ -1370,6 +1368,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
 
         if !app.history_window_shown {
             app.history_window_shown = true;
+            let desired = window_size(ui, app, &m);
             if !app.history_size_set {
                 app.history_size_set = true;
                 vctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));

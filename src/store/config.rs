@@ -7,7 +7,7 @@ use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 
 use crate::dict::WubiScheme;
-use crate::model::{ConditionMetric, ElseAction, InputMode, Mode};
+use crate::model::{ConditionJoin, ConditionMetric, ElseAction, InputMode, Mode};
 
 /// 颜色（序列化为 RGB 三元组，避开 egui::Color32 的 serde 依赖）。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -167,11 +167,17 @@ pub struct Config {
     /// 换段条件是否开启（开启后每段打完按条件处理）。
     #[serde(default)]
     pub auto_rule_enabled: bool,
+    /// “自动换段”前的单选框：勾选后自动换段才生效（未勾选时打完一段不做任何处理）。
+    #[serde(default = "default_true")]
+    pub auto_advance: bool,
     /// 条件一指标与阈值（指标1 >= 阈值1）。
     #[serde(default)]
     pub cond_metric1: ConditionMetric,
     #[serde(default = "default_cond_value1")]
     pub cond_value1: f64,
+    /// 两个条件之间的连接方式（或 / 且）。
+    #[serde(default)]
+    pub cond_join: ConditionJoin,
     /// 条件二指标与阈值（指标2 <= 阈值2）。
     #[serde(default = "default_cond_metric2")]
     pub cond_metric2: ConditionMetric,
@@ -274,8 +280,10 @@ impl Default for Config {
             record_collapsed: false,
             always_on_top: false,
             auto_rule_enabled: false,
+            auto_advance: true,
             cond_metric1: ConditionMetric::Speed,
             cond_value1: default_cond_value1(),
+            cond_join: ConditionJoin::And,
             cond_metric2: default_cond_metric2(),
             cond_value2: 0.0,
             else_action: ElseAction::Shuffle,

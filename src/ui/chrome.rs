@@ -165,7 +165,15 @@ pub fn title_bar_frame(ui: &mut Ui, bar: Rect, bg: Color32, id: Id) -> Response 
         Stroke::new(1.0, Color32::from_gray(210)),
     );
     let drag = ui.interact(bar, id, Sense::click_and_drag());
-    if drag.drag_started_by(egui::PointerButton::Primary) {
+    // click_and_drag 要等指针移动超过 max_click_dist（默认 6px）才判定为拖动，
+    // 表现为“先移动一小段才开始拖”。这里改成按住后指针一开始动就交拖给窗口，
+    // 跟手且不留 6px 空档。
+    // 不在“按下当帧”就拖：单纯点一下标题栏也会进系统拖动循环，窗口会闪一下。
+    let moved = ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+    if drag.is_pointer_button_down_on() && moved {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    } else if drag.drag_started_by(egui::PointerButton::Primary) {
+        // 兜底：按下当帧未命中（如首帧还没有控件矩形）时仍按原拖动阈值触发。
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
     drag
