@@ -1,6 +1,6 @@
 [package]
 name = "typing-trainer"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "离线中文跟打练习器（egui 版）"
 

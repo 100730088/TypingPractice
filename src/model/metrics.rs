@@ -60,7 +60,7 @@ impl ConditionMetric {
             Self::Corrections => m.corrections as f64,
             Self::Backspaces => m.backspaces as f64,
             Self::RepeatSelect => m.repeat_selects as f64,
-            Self::KeyAccuracy => m.key_accuracy,
+            Self::KeyAccuracy => m.key_accuracy.unwrap_or(0.0),
             Self::Count => m.key_count as f64,
         }
     }
@@ -123,13 +123,15 @@ impl ElseAction {
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct SessionMetrics {
+    /// 打字模式（跟打 / 盲打 / 自由），随成绩一起记录，便于区分口径。
+    pub mode: Mode,
     /// 速度（字/分）：正确上屏字数 ÷ 用时。
     pub speed: f64,
     /// 准确率（%）：正确字数 ÷ 已输入字数。
     pub accuracy: f64,
     /// 用时（秒）。
     pub seconds: f64,
-    /// 目标字数。
+    /// 字数：本段已输入字数（整段打满时即段目标字数）。
     pub char_count: usize,
     /// 正确字数。
     pub correct_count: usize,
@@ -137,7 +139,7 @@ pub struct SessionMetrics {
     pub wrong_count: usize,
     /// 击键（键/秒）：物理按键数 ÷ 用时。
     pub keystroke_rate: f64,
-    /// 实际码长：物理按键数 ÷ 字数（段目标字数）。
+    /// 实际码长：物理按键数 ÷ 已输入字数。
     pub code_length: f64,
     /// 理论码长（五笔编码长度均值）。
     pub theory_code_length: f64,
@@ -149,8 +151,9 @@ pub struct SessionMetrics {
     pub enters: usize,
     /// 选重次数。
     pub repeat_selects: usize,
-    /// 键准（%）：有效键数 ÷ 总键数，有效键数 = 键数 − 回改 − 退格。
-    pub key_accuracy: f64,
+    /// 键准（%）：有效键数 ÷ 总键数，有效键数 = 总键数 − 物理退格次数；
+    /// 没有任何物理按键时为 None（无数据，不记为 0%）。
+    pub key_accuracy: Option<f64>,
     /// 总按键次数（物理按键）。
     pub key_count: usize,
 }
@@ -181,11 +184,10 @@ impl SessionMetrics {
         // 自由模式没有示例文本：字数与速度按已输入字数统计。
         let free = session.mode == Mode::Free;
         let correct = if free { input_count } else { counts.0 };
-        let char_count = if free {
-            input_count
-        } else {
-            session.target.len()
-        };
+        // 字数与码长分母统一按已输入字数：整段打满时与段目标字数相等；
+        // 只输入一部分就结束（双击结束 / 实时记录行）时若用段目标字数，
+        // 码长会偏小、正确字数/总字数也会与准确率互相矛盾。
+        let char_count = input_count;
 
         let speed = if seconds > 0.0 {
             correct as f64 / seconds * 60.0
@@ -207,17 +209,17 @@ impl SessionMetrics {
         } else {
             0.0
         };
-        // 原版口径：回改 + 退格 = 物理退格键总次数；键准 = (键数 - 回改 - 退格) / 键数。
+        // 原版口径：回改 + 退格 = 物理退格键总次数；键准 = (键数 - 物理退格) / 键数。
+        // 键准只惩罚物理退格键：修正按“删除字数”计、退格按“按键次数”计，
+        // 用鼠标 / Delete 删除时修正可能大于物理退格次数，直接相加会重复扣分。
         let corrections = keys.corrections;
         let backspaces = keys.backspace.saturating_sub(corrections);
-        let key_accuracy = if keys.total > 0 {
-            let invalid = corrections + backspaces;
-            keys.total.saturating_sub(invalid) as f64 / keys.total as f64 * 100.0
-        } else {
-            0.0
-        };
+        let key_accuracy = (keys.total > 0).then(|| {
+            keys.total.saturating_sub(keys.backspace) as f64 / keys.total as f64 * 100.0
+        });
 
         Self {
+            mode: session.mode,
             speed,
             accuracy,
             seconds,
@@ -259,17 +261,40 @@ mod tests {
         keys.add_corrections(2);
 
         let m = SessionMetrics::compute(&session, &keys, 2.0);
+        assert_eq!(m.mode, Mode::Follow);
         assert_eq!(m.corrections, 2);
         assert_eq!(m.backspaces, 1);
         // 码长 = 键数 / 字数
         assert!((m.code_length - 14.0 / 5.0).abs() < 1e-9);
         // 键准 = (14 - 2 - 1) / 14
         let expect = 11.0 / 14.0 * 100.0;
-        assert!((m.key_accuracy - expect).abs() < 1e-9);
+        assert!((m.key_accuracy.unwrap() - expect).abs() < 1e-9);
     }
 
     #[test]
-    fn corrections_never_exceed_physical_backspaces() {
+    fn partial_input_uses_typed_count_for_length_and_accuracy() {
+        // 只输入 4/10 个字就结束（双击结束 / 实时记录行）：字数与码长分母都按已输入字数，
+        // “正确字数 / 总字数”才能与准确率一致。
+        let mut session = Session::new("abcdefghij".into(), Mode::Follow, 1, 1);
+        session.feed("abcx".into());
+        let mut keys = KeyStats::default();
+        for _ in 0..14 {
+            keys.feed(KeyEvent::Key);
+        }
+
+        let m = SessionMetrics::compute(&session, &keys, 0.0);
+        assert_eq!(m.char_count, 4);
+        assert_eq!(m.correct_count, 3);
+        assert_eq!(m.wrong_count, 1);
+        assert!((m.accuracy - 75.0).abs() < 1e-9);
+        // 码长 = 键数 / 已输入字数（而不是段目标字数 10）。
+        assert!((m.code_length - 14.0 / 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn key_accuracy_counts_only_physical_backspaces() {
+        // 修正（删除字数）可能大于物理退格次数（鼠标选中删除 / Delete 键），
+        // 键准只按物理退格扣分，不会被压到 0。
         let session = Session::new("ab".into(), Mode::Follow, 1, 1);
         let mut keys = KeyStats::default();
         keys.feed(KeyEvent::Key);
@@ -278,6 +303,19 @@ mod tests {
         let m = SessionMetrics::compute(&session, &keys, 1.0);
         assert_eq!(m.corrections, 3);
         assert_eq!(m.backspaces, 0);
-        assert_eq!(m.key_accuracy, 0.0);
+        // 2 个键里 1 次物理退格 → 50%，而不是 (2 - 3 - 0) / 2 被夹成 0%。
+        assert!((m.key_accuracy.unwrap() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn key_accuracy_is_none_without_physical_keys() {
+        // 粘贴等不经 Raw Input 的上屏方式：有字数、无物理按键，键准应为“无数据”而不是 0%。
+        let mut session = Session::new("ab".into(), Mode::Follow, 1, 1);
+        session.feed("ab".into());
+        let m = SessionMetrics::compute(&session, &KeyStats::default(), 2.0);
+        assert_eq!(m.char_count, 2);
+        assert!((m.accuracy - 100.0).abs() < 1e-9);
+        assert_eq!(m.key_accuracy, None);
+        assert_eq!(ConditionMetric::KeyAccuracy.value(&m), 0.0);
     }
 }

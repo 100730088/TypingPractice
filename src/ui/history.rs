@@ -10,7 +10,8 @@ use eframe::egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{
-    Bar, BarChart, HoverPosition, Legend, Line, MarkerShape, Plot, PlotPoints, Points,
+    GridInput, GridMark, HLine, HoverPosition, Legend, Line, LineStyle, MarkerShape, Plot,
+    PlotPoints, Points,
 };
 
 use crate::app::TypingApp;
@@ -33,8 +34,8 @@ const SCROLL_BG: Color32 = Color32::from_rgb(0xE0, 0xE0, 0xE5);
 const RESIZE_EDGE: f32 = 4.0;
 /// 表头筛选按钮图标。
 const FILTER_ICON: &str = "▾";
-/// 只有「方案」「文件」两列带筛选按钮（对应 COLUMNS 下标）。
-const FILTER_COLS: &[usize] = &[2, 3];
+/// 带筛选按钮的列：「方案」「模式」「文件」（对应 COLUMNS 下标）。
+const FILTER_COLS: &[usize] = &[2, 3, 4];
 
 fn is_filterable(idx: usize) -> bool {
     FILTER_COLS.contains(&idx)
@@ -88,7 +89,14 @@ struct MetricSeries {
     name: &'static str,
     unit: &'static str,
     color: Color32,
-    value: fn(&HistoryRecord) -> f64,
+    /// 数值越大是否越快/越好（码长越小越好）。
+    higher_is_better: bool,
+    /// 参考类指标（理论码长）画虚线，便于和实测值区分。
+    dashed: bool,
+    /// 平均时的权重（速度按用时、准确率按字数、键准按总键数、码长按字数，字数为 1）。
+    weight: fn(&HistoryRecord) -> f64,
+    /// None 表示该记录没有此项数据（如零按键时的键准），汇总时跳过。
+    value: fn(&HistoryRecord) -> Option<f64>,
 }
 
 /// Y 轴可选指标组合。
@@ -128,7 +136,10 @@ impl YMetric {
                 name: "打字速度",
                 unit: "字/分",
                 color: Color32::from_rgb(0x20, 0x60, 0xC0),
-                value: |r| r.speed,
+                higher_is_better: true,
+                dashed: false,
+                weight: |r| r.seconds,
+                value: |r| Some(r.speed),
             }],
             Self::AccuracyKeys => vec![
                 MetricSeries {
@@ -136,13 +147,20 @@ impl YMetric {
                     name: "准确率",
                     unit: "%",
                     color: Color32::from_rgb(0xD0, 0x60, 0x20),
-                    value: |r| r.accuracy,
+                    higher_is_better: true,
+                    dashed: false,
+                    weight: |r| (r.correct_count + r.wrong_count) as f64,
+                    value: |r| Some(r.accuracy),
                 },
                 MetricSeries {
                     key: "key_accuracy",
                     name: "键准确率",
                     unit: "%",
                     color: Color32::from_rgb(0x80, 0x45, 0xB0),
+                    higher_is_better: true,
+                    dashed: false,
+                    // 键准是按按键数计算的比例，平均汇总须按总键数加权而非字数。
+                    weight: |r| r.key_count as f64,
                     value: |r| r.key_accuracy,
                 },
             ],
@@ -151,7 +169,10 @@ impl YMetric {
                 name: "练习字数",
                 unit: "字",
                 color: Color32::from_rgb(0x2E, 0x8B, 0x57),
-                value: |r| r.char_count as f64,
+                higher_is_better: true,
+                dashed: false,
+                weight: |_| 1.0,
+                value: |r| Some(r.char_count as f64),
             }],
             Self::CodeLength => vec![
                 MetricSeries {
@@ -159,52 +180,143 @@ impl YMetric {
                     name: "码长",
                     unit: "码",
                     color: Color32::from_rgb(0x0E, 0x8C, 0x9A),
-                    value: |r| r.code_length,
+                    higher_is_better: false,
+                    dashed: false,
+                    weight: |r| r.char_count as f64,
+                    value: |r| Some(r.code_length),
                 },
                 MetricSeries {
                     key: "theory_code_length",
                     name: "理论码长",
                     unit: "码",
                     color: Color32::from_rgb(0x78, 0x7E, 0x8C),
-                    value: |r| r.theory_code_length,
+                    higher_is_better: false,
+                    dashed: true,
+                    weight: |r| r.char_count as f64,
+                    value: |r| Some(r.theory_code_length),
                 },
             ],
         }
     }
 }
 
-/// X 轴模式：按记录序号或按每条记录的日期显示。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum XMode {
-    PerRecord,
-    ByDate,
+/// 图表日期范围（顶部下拉菜单），默认今天。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DatePreset {
+    #[default]
+    Today,
+    Last3Days,
+    LastMonth,
+    LastYear,
+    All,
 }
 
-impl XMode {
-    const ALL: [Self; 2] = [Self::PerRecord, Self::ByDate];
+impl DatePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Today,
+        Self::Last3Days,
+        Self::LastMonth,
+        Self::LastYear,
+        Self::All,
+    ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::PerRecord => "每次",
-            Self::ByDate => "日期区间",
+            Self::Today => "今天",
+            Self::Last3Days => "最近三天",
+            Self::LastMonth => "最近一个月",
+            Self::LastYear => "最近一年",
+            Self::All => "全部",
+        }
+    }
+
+    /// 该范围最早日期（YYYY-MM-DD）；None 表示不限。
+    fn start_date(self) -> Option<String> {
+        let back_days = match self {
+            Self::Today => 0,
+            Self::Last3Days => 2,
+            Self::LastMonth => 29,
+            Self::LastYear => 364,
+            Self::All => return None,
+        };
+        Some(date_from_days(today_days() - back_days))
+    }
+}
+
+/// 采样精度：每条记录 / 按小时 / 天 / 周 / 月聚合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SampleGranularity {
+    #[default]
+    Record,
+    Hour,
+    Day,
+    Week,
+    Month,
+}
+
+impl SampleGranularity {
+    pub const ALL: [Self; 5] = [
+        Self::Record,
+        Self::Hour,
+        Self::Day,
+        Self::Week,
+        Self::Month,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Record => "次",
+            Self::Hour => "小时",
+            Self::Day => "天",
+            Self::Week => "周",
+            Self::Month => "月",
         }
     }
 }
 
-/// 图表类型：折线或堆叠条形。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChartKind {
-    Line,
-    Bar,
+/// 同一采样区间内多条记录的汇总方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartAgg {
+    #[default]
+    Avg,
+    Fastest,
+    Slowest,
 }
 
-impl ChartKind {
-    const ALL: [Self; 2] = [Self::Line, Self::Bar];
+impl ChartAgg {
+    pub const ALL: [Self; 3] = [Self::Avg, Self::Fastest, Self::Slowest];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Line => "折线图",
-            Self::Bar => "条形图",
+            Self::Avg => "平均",
+            Self::Fastest => "最快",
+            Self::Slowest => "最慢",
+        }
+    }
+
+    /// 把一个区间内的取值汇总成一个数；平均按权重（用时/字数）加权，
+    /// 最快/最慢按指标方向取优/取劣。
+    fn combine(self, values: &[f64], weights: &[f64], higher_is_better: bool) -> f64 {
+        match self {
+            Self::Avg => {
+                let total: f64 = weights.iter().sum();
+                if total > 0.0 {
+                    values
+                        .iter()
+                        .zip(weights)
+                        .map(|(value, weight)| value * weight)
+                        .sum::<f64>()
+                        / total
+                } else if values.is_empty() {
+                    0.0
+                } else {
+                    values.iter().sum::<f64>() / values.len() as f64
+                }
+            }
+            Self::Fastest if higher_is_better => values.iter().copied().fold(f64::MIN, f64::max),
+            Self::Fastest => values.iter().copied().fold(f64::MAX, f64::min),
+            Self::Slowest if higher_is_better => values.iter().copied().fold(f64::MAX, f64::min),
+            Self::Slowest => values.iter().copied().fold(f64::MIN, f64::max),
         }
     }
 }
@@ -214,6 +326,8 @@ enum Cell {
     Text(String),
     Int(u64),
     Num(f64),
+    /// 无数据（如零按键时的键准），排序时排在数值之前。
+    Empty,
 }
 
 impl Cell {
@@ -222,6 +336,7 @@ impl Cell {
             Cell::Text(s) => s.clone(),
             Cell::Int(n) => n.to_string(),
             Cell::Num(n) => format!("{n:.2}"),
+            Cell::Empty => "—".to_owned(),
         }
     }
 
@@ -230,6 +345,9 @@ impl Cell {
             (Cell::Text(a), Cell::Text(b)) => a.cmp(b),
             (Cell::Int(a), Cell::Int(b)) => a.cmp(b),
             (Cell::Num(a), Cell::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (Cell::Empty, Cell::Empty) => Ordering::Equal,
+            (Cell::Empty, _) => Ordering::Less,
+            (_, Cell::Empty) => Ordering::Greater,
             _ => Ordering::Equal,
         }
     }
@@ -257,6 +375,7 @@ const COLUMNS: &[ColumnDef] = &[
     ColumnDef { title: "#", value: |_, i| Cell::Int(i as u64 + 1) },
     ColumnDef { title: "时间", value: |r, _| Cell::Text(r.time.clone()) },
     ColumnDef { title: "方案", value: |r, _| Cell::Text(r.scheme.clone()) },
+    ColumnDef { title: "模式", value: |r, _| Cell::Text(r.mode.clone()) },
     ColumnDef { title: "文件", value: |r, _| Cell::Text(file_stem(&r.file)) },
     ColumnDef { title: "段", value: |r, _| Cell::Int(r.segment as u64) },
     ColumnDef { title: "速度(字/分)", value: |r, _| Cell::Num(r.speed) },
@@ -267,12 +386,16 @@ const COLUMNS: &[ColumnDef] = &[
     ColumnDef { title: "总字数", value: |r, _| Cell::Int(r.char_count as u64) },
     ColumnDef { title: "错字数", value: |r, _| Cell::Int(r.wrong_count as u64) },
     ColumnDef { title: "用时(秒)", value: |r, _| Cell::Num(r.seconds) },
-    ColumnDef { title: "修正", value: |r, _| Cell::Int(r.corrections as u64) },
+    ColumnDef { title: "回改", value: |r, _| Cell::Int(r.corrections as u64) },
     ColumnDef { title: "退格", value: |r, _| Cell::Int(r.backspaces as u64) },
     ColumnDef { title: "重复选", value: |r, _| Cell::Int(r.repeat_selects as u64) },
+    ColumnDef { title: "回车", value: |r, _| Cell::Int(r.enters as u64) },
     ColumnDef { title: "总键数", value: |r, _| Cell::Int(r.key_count as u64) },
     ColumnDef { title: "准确率(%)", value: |r, _| Cell::Num(r.accuracy) },
-    ColumnDef { title: "键准确率(%)", value: |r, _| Cell::Num(r.key_accuracy) },
+    ColumnDef {
+        title: "键准确率(%)",
+        value: |r, _| r.key_accuracy.map_or(Cell::Empty, Cell::Num),
+    },
 ];
 
 /// 某列出现过的全部值（排序去重），供下拉筛选使用。
@@ -388,7 +511,7 @@ fn chart_desired_size(ui: &Ui, m: &Metrics) -> Vec2 {
     let max_w = monitor.map(|s| s.x * 0.9).unwrap_or(1280.0);
     let max_h = monitor.map(|s| s.y * 0.8).unwrap_or(800.0);
     let title_h = crate::ui::chrome::TITLE_H;
-    // 与绘制顺序保持一致：工具栏 → 分隔线 → 统计卡片 → 图表区 → X 轴切换行。
+    // 与绘制顺序保持一致：工具栏 → 分隔线 → 统计卡片 → 图表区 → 采样精度切换行。
     let toolbar_h = m.row_h + CHART_ROW_GAP * 2.0 + 1.0;
     let stats_h = stats_row_h(m);
     let axis_row_h = ui.spacing().interact_size.y;
@@ -685,44 +808,6 @@ fn show_filter_popup(
     });
 }
 
-/// 日期区间筛选按钮文字：空字符串表示该端不限。
-fn date_range_label(from: &str, to: &str) -> String {
-    let from = from.trim();
-    let to = to.trim();
-    match (from.is_empty(), to.is_empty()) {
-        (true, true) => "日期：全部".to_owned(),
-        (false, true) => format!("日期：{from} 起"),
-        (true, false) => format!("日期：至 {to}"),
-        (false, false) => format!("日期：{from} ~ {to}"),
-    }
-}
-
-/// 日期区间筛选弹窗：两个输入框（YYYY-MM-DD），留空表示不限。
-/// 用 CloseOnClickOutside：点输入框编辑时不会把弹窗关掉。
-fn show_date_range_popup(resp: egui::Response, from: &mut String, to: &mut String, m: &Metrics) {
-    egui::Popup::menu(&resp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_min_width(m.line_h * 12.0);
-            for (label, value) in [("起始", &mut *from), ("结束", &mut *to)] {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = m.gap;
-                    ui.label(label);
-                    ui.add(
-                        egui::TextEdit::singleline(value)
-                            .hint_text("YYYY-MM-DD")
-                            .desired_width(m.line_h * 7.0),
-                    );
-                });
-            }
-            ui.separator();
-            if ui.button("清除").clicked() {
-                from.clear();
-                to.clear();
-            }
-        });
-}
-
 /// 工具栏筛选按钮文字：直接反映当前筛选状态。
 fn filter_button_label(idx: usize, filters: &[Option<Vec<String>>]) -> String {
     let title = COLUMNS[idx].title;
@@ -743,24 +828,25 @@ fn combo_width(ui: &Ui, labels: &[&str], m: &Metrics) -> f32 {
         + 2.0 * m.button_pad.x
 }
 
-/// 图表区顶部工具栏：Y 轴 / 类型下拉 + 方案 / 文件筛选。
-/// X 轴切换放在图表下方（替代原来的轴名），这里不再显示。
+/// 图表区顶部工具栏：Y 轴 / 类型下拉 + 方案 / 模式 / 文件筛选 + 日期范围下拉。
+/// 采样精度放在图表下方。
 fn draw_chart_toolbar(
     ui: &mut Ui,
     y_metric: &mut YMetric,
-    chart_kind: &mut ChartKind,
+    chart_agg: &mut ChartAgg,
     filters: &mut [Option<Vec<String>>],
     records: &[HistoryRecord],
-    date_from: &mut String,
-    date_to: &mut String,
+    date_preset: &mut DatePreset,
     m: &Metrics,
 ) {
     // 分隔线放在工具栏上方，与统计行隔开。
     ui.separator();
     let y_labels: Vec<&str> = YMetric::ALL.iter().map(|v| v.label()).collect();
-    let kind_labels: Vec<&str> = ChartKind::ALL.iter().map(|v| v.label()).collect();
+    let agg_labels: Vec<&str> = ChartAgg::ALL.iter().map(|v| v.label()).collect();
+    let preset_labels: Vec<&str> = DatePreset::ALL.iter().map(|v| v.label()).collect();
     let y_w = combo_width(ui, &y_labels, m);
-    let kind_w = combo_width(ui, &kind_labels, m);
+    let agg_w = combo_width(ui, &agg_labels, m);
+    let preset_w = combo_width(ui, &preset_labels, m);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = m.gap;
@@ -781,20 +867,25 @@ fn draw_chart_toolbar(
             show_filter_popup(resp, records, idx, &mut filters[idx], m);
         }
 
-        // 日期区间筛选放在“方案 / 文件”右侧。
-        let label = date_range_label(date_from, date_to);
-        let w = text_width(ui, &label, &m.font) + 2.0 * m.button_pad.x;
-        let resp = ui.add_sized(Vec2::new(w, m.row_h), egui::Button::new(label));
-        show_date_range_popup(resp, date_from, date_to, m);
+        // 日期范围下拉：今天 / 最近三天 / 最近一个月 / 最近一年 / 全部。
+        ui.label("日期");
+        egui::ComboBox::from_id_salt("history_date_preset")
+            .selected_text(date_preset.label())
+            .width(preset_w)
+            .show_ui(ui, |ui| {
+                for value in DatePreset::ALL {
+                    ui.selectable_value(date_preset, value, value.label());
+                }
+            });
 
-        // “类型”下拉放到本行最右侧。
+        // “类型”下拉（平均 / 最快 / 最慢）放到本行最右侧。
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt("history_chart_kind")
-                .selected_text(chart_kind.label())
-                .width(kind_w)
+            egui::ComboBox::from_id_salt("history_chart_agg")
+                .selected_text(chart_agg.label())
+                .width(agg_w)
                 .show_ui(ui, |ui| {
-                    for value in ChartKind::ALL {
-                        ui.selectable_value(chart_kind, value, value.label());
+                    for value in ChartAgg::ALL {
+                        ui.selectable_value(chart_agg, value, value.label());
                     }
                 });
             ui.label("类型");
@@ -807,42 +898,317 @@ fn date_key(time: &str) -> &str {
     time.get(..10).unwrap_or(time)
 }
 
-/// X 轴刻度只显示月日。
-fn short_date(date: &str) -> &str {
-    date.get(5..10).unwrap_or(date)
+/// 公历年月日 → 1970-01-01 起的天数（Howard Hinnant 算法）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// 1970-01-01 起的天数 → 公历年月日。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// "YYYY-MM-DD" → 天数；格式不符返回 None。
+fn days_from_date(date: &str) -> Option<i64> {
+    let y = date.get(0..4)?.parse::<i64>().ok()?;
+    let m = date.get(5..7)?.parse::<u32>().ok()?;
+    let d = date.get(8..10)?.parse::<u32>().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+/// 天数 → "YYYY-MM-DD"。
+fn date_from_days(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 本地“今天”的天数（0 = 1970-01-01）。
+fn today_days() -> i64 {
+    days_from_date(&crate::store::history::now_string()).unwrap_or(0)
 }
 
 #[derive(Debug, Clone)]
 struct ChartSeries {
     def: MetricSeries,
-    values: Vec<f64>,
+    /// 每个桶的汇总值；None 表示该区间没有记录（折线在此断开）。
+    values: Vec<Option<f64>>,
+}
+
+#[derive(Debug, Clone)]
+struct ChartBucket {
+    label: String,
+    /// 该桶内的记录数（补齐的空白区间为 0）。
+    count: usize,
+    /// 点击数据点时定位表格用的行键。
+    pick: Option<String>,
+    /// 跳过空白区间时，说明距上一非空采样点跨越了多少个空白区间。
+    gap_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ChartData {
-    labels: Vec<String>,
+    buckets: Vec<ChartBucket>,
     series: Vec<ChartSeries>,
 }
 
-/// 按 X 轴模式整理绘图数据；日期模式仅把 X 轴标签换成日期，不做聚合平均。
+/// 表格行 / 图表数据点的唯一定位键。
+fn row_key(record: &HistoryRecord) -> String {
+    format!("{}|{}|{}", record.time, record.file, record.segment)
+}
+
+/// 最快/最慢统计时忽略过短的记录（部分输入、几秒即停）。
+const EXTREME_MIN_SECONDS: f64 = 3.0;
+const EXTREME_MIN_CHARS: usize = 10;
+
+/// 一条记录在给定采样精度下的（分组键, 横轴标签）。
+/// 时间固定为 "YYYY-MM-DD HH:MM:SS"，横轴标签只保留能区分的部分。
+fn bucket_of(time: &str, granularity: SampleGranularity) -> (String, String) {
+    let date = date_key(time);
+    let month_day = date.get(5..10).unwrap_or(date);
+    let hour_minute = time.get(5..16).unwrap_or(date); // "MM-DD HH:MM"
+    match granularity {
+        SampleGranularity::Record => (time.to_owned(), hour_minute.to_owned()),
+        SampleGranularity::Hour => (
+            time.get(..13).unwrap_or(time).to_owned(),
+            format!("{}:00", time.get(5..13).unwrap_or(date)),
+        ),
+        SampleGranularity::Day => (date.to_owned(), month_day.to_owned()),
+        SampleGranularity::Week => match days_from_date(date) {
+            // 以周一为一周起点。
+            Some(days) => {
+                let start = date_from_days(days - (days + 3).rem_euclid(7));
+                let label = start.get(5..10).unwrap_or(&start).to_owned();
+                (start, label)
+            }
+            None => (date.to_owned(), month_day.to_owned()),
+        },
+        SampleGranularity::Month => (
+            time.get(..7).unwrap_or(date).to_owned(),
+            time.get(..7).unwrap_or(date).to_owned(),
+        ),
+    }
+}
+
+/// 补齐首尾之间没有记录的区间，生成连续的（键, 标签）序列；跨度过大时放弃补齐。
+fn bucket_sequence(from: &str, to: &str, granularity: SampleGranularity) -> Vec<(String, String)> {
+    const MAX_BUCKETS: i64 = 2000;
+    match granularity {
+        SampleGranularity::Record => Vec::new(),
+        SampleGranularity::Hour => {
+            let (Some(start), Some(end)) = (hour_ordinal(from), hour_ordinal(to)) else {
+                return Vec::new();
+            };
+            if end < start || end - start > MAX_BUCKETS {
+                return Vec::new();
+            }
+            (start..=end)
+                .map(|ordinal| {
+                    let date = date_from_days(ordinal.div_euclid(24));
+                    let hour = ordinal.rem_euclid(24);
+                    let label = format!("{} {hour:02}:00", date.get(5..10).unwrap_or(&date));
+                    (format!("{date} {hour:02}"), label)
+                })
+                .collect()
+        }
+        SampleGranularity::Day | SampleGranularity::Week => {
+            let (Some(start), Some(end)) = (days_from_date(from), days_from_date(to)) else {
+                return Vec::new();
+            };
+            let step = if granularity == SampleGranularity::Week { 7 } else { 1 };
+            if end < start || (end - start) / step > MAX_BUCKETS {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut day = start;
+            while day <= end {
+                let date = date_from_days(day);
+                let label = date.get(5..10).unwrap_or(&date).to_owned();
+                out.push((date, label));
+                day += step;
+            }
+            out
+        }
+        SampleGranularity::Month => {
+            let (Some(start), Some(end)) = (month_ordinal(from), month_ordinal(to)) else {
+                return Vec::new();
+            };
+            if end < start || end - start > MAX_BUCKETS {
+                return Vec::new();
+            }
+            (start..=end)
+                .map(|ordinal| {
+                    let key = format!(
+                        "{:04}-{:02}",
+                        ordinal.div_euclid(12),
+                        ordinal.rem_euclid(12) + 1
+                    );
+                    (key.clone(), key)
+                })
+                .collect()
+        }
+    }
+}
+
+/// "YYYY-MM-DD HH" → 1970 起的第几个小时。
+fn hour_ordinal(key: &str) -> Option<i64> {
+    let day = days_from_date(key.get(..10)?)?;
+    let hour = key.get(11..13)?.parse::<i64>().ok()?;
+    Some(day * 24 + hour)
+}
+
+/// "YYYY-MM" → 1970 起的第几个月。
+fn month_ordinal(key: &str) -> Option<i64> {
+    let year = key.get(0..4)?.parse::<i64>().ok()?;
+    let month = key.get(5..7)?.parse::<i64>().ok()?;
+    Some(year * 12 + month - 1)
+}
+
+/// 按采样精度把（已按时间升序的）记录分桶、补齐空白区间，并按汇总方式生成绘图数据。
 fn build_chart_data(
     records: &[&HistoryRecord],
     y_metric: YMetric,
-    x_mode: XMode,
+    granularity: SampleGranularity,
+    agg: ChartAgg,
+    skip_empty: bool,
 ) -> ChartData {
     let defs = y_metric.series();
-    let labels = match x_mode {
-        XMode::PerRecord => (1..=records.len()).map(|i| format!("第{i}次")).collect(),
-        XMode::ByDate => records.iter().map(|r| date_key(&r.time).to_owned()).collect(),
+    let mut groups: Vec<(String, String, Vec<&HistoryRecord>)> = Vec::new();
+    for record in records {
+        let (key, label) = bucket_of(&record.time, granularity);
+        match groups.last_mut() {
+            Some((last_key, _, list)) if *last_key == key => list.push(record),
+            _ => groups.push((key, label, vec![record])),
+        }
+    }
+
+    // 同一天内的“次”精度只显示时:分，避免横轴标签过长。
+    if granularity == SampleGranularity::Record {
+        if let (Some(first), Some(last)) = (records.first(), records.last()) {
+            if date_key(&first.time) == date_key(&last.time) {
+                for (_, label, _) in &mut groups {
+                    if label.len() > 6 {
+                        *label = label[6..].to_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    // 默认补齐首尾之间没有记录的区间，折线在空白处断开；
+    // 开启「跳过空白日」时保留紧凑序列，让折线直接跨越空白区间。
+    if !skip_empty && groups.len() > 1 {
+        let (first, last) = (groups[0].0.clone(), groups[groups.len() - 1].0.clone());
+        let wanted = bucket_sequence(&first, &last, granularity);
+        if !wanted.is_empty() {
+            let mut merged = Vec::with_capacity(wanted.len());
+            let mut source = groups.into_iter().peekable();
+            for (key, label) in wanted {
+                match source.peek() {
+                    Some((existing, _, _)) if *existing == key => {
+                        if let Some(group) = source.next() {
+                            merged.push(group);
+                        }
+                    }
+                    _ => merged.push((key, label, Vec::new())),
+                }
+            }
+            groups = merged;
+        }
+    }
+
+    // 跳过空白区间后横轴等距排列，悬停时注明跨越的空白区间数，避免误读时间间隔。
+    let gap_notes: Vec<Option<String>> = if skip_empty {
+        let unit = match granularity {
+            SampleGranularity::Hour => "小时",
+            SampleGranularity::Day => "天",
+            SampleGranularity::Week => "周",
+            SampleGranularity::Month => "个月",
+            SampleGranularity::Record => "",
+        };
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _, _))| {
+                if i == 0 || unit.is_empty() {
+                    return None;
+                }
+                let prev = &groups[i - 1].0;
+                let gap = match granularity {
+                    SampleGranularity::Hour => hour_ordinal(key)? - hour_ordinal(prev)? - 1,
+                    SampleGranularity::Day => days_from_date(key)? - days_from_date(prev)? - 1,
+                    SampleGranularity::Week => {
+                        (days_from_date(key)? - days_from_date(prev)?) / 7 - 1
+                    }
+                    SampleGranularity::Month => month_ordinal(key)? - month_ordinal(prev)? - 1,
+                    SampleGranularity::Record => 0,
+                };
+                (gap > 0).then(|| format!("跳过 {gap} {unit}"))
+            })
+            .collect()
+    } else {
+        vec![None; groups.len()]
     };
+
+    let mut buckets = Vec::with_capacity(groups.len());
+    let mut series_values: Vec<Vec<Option<f64>>> = vec![Vec::new(); defs.len()];
+    for (idx, (_, label, group)) in groups.iter().enumerate() {
+        // 最快/最慢忽略过短记录（部分输入、几秒即停），避免极端值失真。
+        let mut eligible: Vec<&HistoryRecord> = group.to_vec();
+        if agg != ChartAgg::Avg {
+            let filtered: Vec<&HistoryRecord> = group
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.seconds >= EXTREME_MIN_SECONDS
+                        && r.correct_count + r.wrong_count >= EXTREME_MIN_CHARS
+                })
+                .collect();
+            if !filtered.is_empty() {
+                eligible = filtered;
+            }
+        }
+        for (i, def) in defs.iter().enumerate() {
+            let points: Vec<(f64, f64)> = eligible
+                .iter()
+                .filter_map(|r| (def.value)(r).map(|v| (v, (def.weight)(r))))
+                .collect();
+            let value = if points.is_empty() {
+                None
+            } else {
+                let (values, weights): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+                Some(agg.combine(&values, &weights, def.higher_is_better))
+            };
+            series_values[i].push(value);
+        }
+        buckets.push(ChartBucket {
+            label: label.clone(),
+            count: group.len(),
+            pick: group.first().map(|r| row_key(r)),
+            gap_note: gap_notes[idx].clone(),
+        });
+    }
+
     let series = defs
         .into_iter()
-        .map(|def| ChartSeries {
-            def,
-            values: records.iter().map(|r| (def.value)(r)).collect(),
-        })
+        .zip(series_values)
+        .map(|(def, values)| ChartSeries { def, values })
         .collect();
-    ChartData { labels, series }
+    ChartData { buckets, series }
 }
 
 /// 统计卡片：单张卡片的尺寸由字体行高与间距推导。
@@ -883,12 +1249,44 @@ fn draw_stat_card(
     );
 }
 
-/// 顶部统计摘要：让数据点较少时仍有足够信息密度。
+/// 当前记录范围内的平均速度：按用时对每条记录的 speed 加权。
+/// 与图表「平均」采样同一口径，保证参考线始终落在各采样点之间。
+fn average_speed(records: &[&HistoryRecord]) -> f64 {
+    let total_seconds: f64 = records.iter().map(|r| r.seconds).sum();
+    if total_seconds > 0.0 {
+        let weighted: f64 = records.iter().map(|r| r.speed * r.seconds).sum();
+        weighted / total_seconds
+    } else if !records.is_empty() {
+        records.iter().map(|r| r.speed).sum::<f64>() / records.len() as f64
+    } else {
+        0.0
+    }
+}
+
+/// 当前记录范围内的平均准确率：按已输入字数对每条记录的 accuracy 加权。
+fn average_accuracy(records: &[&HistoryRecord]) -> f64 {
+    let total_typed: f64 = records
+        .iter()
+        .map(|r| (r.correct_count + r.wrong_count) as f64)
+        .sum();
+    if total_typed > 0.0 {
+        let weighted: f64 = records
+            .iter()
+            .map(|r| r.accuracy * (r.correct_count + r.wrong_count) as f64)
+            .sum();
+        weighted / total_typed
+    } else if !records.is_empty() {
+        records.iter().map(|r| r.accuracy).sum::<f64>() / records.len() as f64
+    } else {
+        0.0
+    }
+}
+
+/// 顶部统计摘要：让数据点较少时仍有足够信息密度（平均按用时/字数加权）。
 fn draw_chart_summary(ui: &mut Ui, records: &[&HistoryRecord], m: &Metrics) {
-    let divisor = records.len().max(1) as f64;
-    let avg_speed = records.iter().map(|r| r.speed).sum::<f64>() / divisor;
+    let avg_speed = average_speed(records);
+    let avg_accuracy = average_accuracy(records);
     let max_speed = records.iter().map(|r| r.speed).fold(0.0_f64, f64::max);
-    let avg_accuracy = records.iter().map(|r| r.accuracy).sum::<f64>() / divisor;
     let cards = [
         ("记录数", records.len().to_string()),
         ("平均速度", format!("{avg_speed:.1} 字/分")),
@@ -906,48 +1304,26 @@ fn draw_chart_summary(ui: &mut Ui, records: &[&HistoryRecord], m: &Metrics) {
     });
 }
 
-/// 构造一条柱状序列；双指标时第二根柱通过 stack_on 堆叠在第一根上。
-fn make_bar_chart(series: &ChartSeries, labels: &[String], bar_width: f64) -> BarChart {
-    let bars: Vec<Bar> = series
-        .values
-        .iter()
-        .enumerate()
-        .map(|(i, value)| {
-            let label = labels.get(i).map(String::as_str).unwrap_or("");
-            Bar::new((i + 1) as f64, *value)
-                .name(format!("{label}：{value:.2}{}", series.def.unit))
-                .fill(series.def.color.linear_multiply(0.72))
-                .stroke(Stroke::new(1.0, series.def.color))
-                .width(bar_width)
-        })
-        .collect();
-    BarChart::new(series.def.name, bars)
-        .id((series.def.key, "bar"))
-        .color(series.def.color)
-        .width(bar_width)
-        .vertical()
-}
-
-/// 按当前轴 / 类型设置绘制成绩图表。
+/// 绘制成绩图表：折线 + 数据点，空白区间断开，支持缩放与点击定位到表格。
 fn draw_chart(
     ui: &mut Ui,
-    records: &[&HistoryRecord],
+    app: &mut TypingApp,
+    data: &ChartData,
     y_metric: YMetric,
-    x_mode: &mut XMode,
-    chart_kind: ChartKind,
+    avg_speed: f64,
     m: &Metrics,
 ) {
     // 行间距由调用方统一设为 CHART_ROW_GAP；统计行已由调用方画在工具栏上方。
-    let by_date = *x_mode == XMode::ByDate;
-    let data = build_chart_data(records, y_metric, *x_mode);
-    let point_count = data.labels.len();
-    // 图表下方要放 X 轴切换行：高度吃掉统计行与轴切换行以外的剩余空间。
+    let point_count = data.buckets.len();
+    let reset_zoom = std::mem::take(&mut app.history_reset_zoom);
+    // 图表下方要放采样精度切换行：高度吃掉统计行与切换行以外的剩余空间。
     let axis_row_h = ui.spacing().interact_size.y;
     let plot_h = (ui.available_height() - m.pad * 2.0 - axis_row_h - CHART_ROW_GAP)
         .max(m.line_h * 14.0);
     let line_w = (m.line_h * 0.11).clamp(1.5, 2.5);
     let marker_r = (m.line_h * 0.18).clamp(2.5, 4.0);
-    let bar_w = 0.72_f64;
+    // 单序列才填充面积；两条线叠加填充会发浑。
+    let fill_alpha = if data.series.len() == 1 { 0.10 } else { 0.0 };
 
     let frame = egui::Frame::new()
         .fill(Color32::from_gray(250))
@@ -957,105 +1333,196 @@ fn draw_chart(
             (m.pad.round() as i8).max(1),
             (m.pad.round() as i8).max(1),
         ));
-    frame.show(ui, |ui| {
-        Plot::new("history_chart")
-            .legend(
-                Legend::default()
-                    .position(egui_plot::Corner::RightTop)
-                    .title(y_metric.label()),
-            )
-            .y_axis_label(y_metric.unit())
-            .x_axis_formatter(|mark, _| {
-                let idx = (mark.value.round() as isize - 1).max(0) as usize;
-                match data.labels.get(idx) {
-                    Some(label) if by_date => short_date(label).to_owned(),
-                    Some(_) => format!("{}", idx + 1),
-                    None => format!("{}", mark.value.round() as i64),
-                }
-            })
-            .y_axis_formatter(move |mark, _| format!("{}{}", mark.value.round() as i64, y_metric.unit()))
-            .label_formatter(|pos| {
-                let position = match pos {
-                    HoverPosition::NearDataPoint { position, .. } => position,
-                    HoverPosition::Elsewhere { position } => position,
-                };
-                let idx = (position.x.round() as isize - 1).max(0) as usize;
-                if idx >= data.labels.len() {
-                    return None;
-                }
-                let mut text = data.labels[idx].clone();
-                for series in &data.series {
-                    if let Some(value) = series.values.get(idx) {
-                        text.push_str(&format!(
-                            "\n{}：{:.2}{}",
-                            series.def.name, value, series.def.unit
-                        ));
+    let plot_response = frame
+        .show(ui, |ui| {
+            let mut plot = Plot::new("history_chart")
+                .legend(
+                    Legend::default()
+                        .position(egui_plot::Corner::RightTop)
+                        .title(y_metric.label()),
+                )
+                .y_axis_label(y_metric.unit())
+                .x_axis_formatter(|mark, _| {
+                    let idx = (mark.value.round() as isize - 1).max(0) as usize;
+                    data.buckets
+                        .get(idx)
+                        .map(|bucket| bucket.label.clone())
+                        .unwrap_or_else(|| format!("{}", mark.value.round() as i64))
+                })
+                // 横轴最多标 8 个刻度，避免「次」精度下标签挤在一起。
+                .x_grid_spacer(|input: GridInput| {
+                    let (min, max) = input.bounds;
+                    let step = ((max - min).max(1.0) / 8.0).ceil().max(1.0);
+                    let mut marks = Vec::new();
+                    let mut x = (min / step).ceil() * step;
+                    while x <= max + 1e-6 && marks.len() < 64 {
+                        marks.push(GridMark {
+                            value: x,
+                            step_size: step,
+                        });
+                        x += step;
                     }
-                }
-                Some(text)
-            })
-            .grid_color(Color32::from_gray(220))
-            .grid_fade(0.9)
-            .clamp_grid(true)
-            .show_crosshair(true)
-            .allow_scroll(false)
-            .height(plot_h)
-            .include_x(0.5)
-            .include_x(point_count as f64 + 0.5)
-            .include_y(0.0)
-            .show(ui, |plot_ui| match chart_kind {
-                ChartKind::Line => {
+                    marks
+                })
+                .y_axis_formatter(move |mark, _| format!("{}{}", mark.value.round() as i64, y_metric.unit()))
+                .label_formatter(|pos| {
+                    let position = match pos {
+                        HoverPosition::NearDataPoint { position, .. } => position,
+                        HoverPosition::Elsewhere { position } => position,
+                    };
+                    let idx = (position.x.round() as isize - 1).max(0) as usize;
+                    let bucket = data.buckets.get(idx)?;
+                    let mut text = bucket.label.clone();
+                    if let Some(gap_note) = &bucket.gap_note {
+                        text.push_str(&format!("（{gap_note}）"));
+                    }
+                    if bucket.count == 0 {
+                        text.push_str("\n（无记录）");
+                    } else if bucket.count > 1 {
+                        text.push_str(&format!("\n共 {} 条记录", bucket.count));
+                    }
                     for series in &data.series {
-                        let line_points: PlotPoints = series
-                            .values
+                        if let Some(Some(value)) = series.values.get(idx) {
+                            text.push_str(&format!(
+                                "\n{}：{:.2}{}",
+                                series.def.name, value, series.def.unit
+                            ));
+                        }
+                    }
+                    Some(text)
+                })
+                .grid_color(Color32::from_gray(220))
+                .grid_fade(0.9)
+                .clamp_grid(true)
+                .show_crosshair(true)
+                .allow_scroll(false)
+                .allow_zoom(true)
+                .allow_drag(true)
+                .height(plot_h)
+                .include_x(0.5)
+                .include_x(point_count as f64 + 0.5);
+            // 准确率上限定 100；下限取数据最低值往下取整到十位（如 74.5 → 70），刻度更整齐。
+            if y_metric == YMetric::AccuracyKeys {
+                let lowest = data
+                    .series
+                    .iter()
+                    .flat_map(|s| s.values.iter().flatten())
+                    .fold(f64::INFINITY, |a, b| a.min(*b));
+                let lower = if lowest.is_finite() {
+                    let floored = (lowest / 10.0).floor() * 10.0;
+                    // 全部为 100 时留出一格，避免上下限重合。
+                    if floored >= 100.0 { 90.0 } else { floored.max(0.0) }
+                } else {
+                    0.0
+                };
+                plot = plot.include_y(lower).include_y(100.0);
+            }
+            plot.show(ui, |plot_ui| {
+                if reset_zoom {
+                    plot_ui.set_auto_bounds(egui::Vec2b::new(true, true));
+                }
+                if y_metric == YMetric::Speed && avg_speed > 0.0 {
+                    plot_ui.hline(
+                        HLine::new(format!("平均 {avg_speed:.1} 字/分"), avg_speed)
+                            .color(Color32::from_gray(160))
+                            .width(1.0)
+                            .style(LineStyle::dashed_dense()),
+                    );
+                }
+                for series in &data.series {
+                    // 按连续区间分段绘制；空白桶（None）处断开折线。
+                    let mut begin: Option<usize> = None;
+                    let mut runs: Vec<(usize, usize)> = Vec::new();
+                    for (i, value) in series.values.iter().enumerate() {
+                        match (value.is_some(), begin) {
+                            (true, None) => begin = Some(i),
+                            (false, Some(start)) => {
+                                runs.push((start, i));
+                                begin = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(start) = begin {
+                        runs.push((start, series.values.len()));
+                    }
+                    for (run_index, (start, end)) in runs.into_iter().enumerate() {
+                        let points: PlotPoints = series.values[start..end]
                             .iter()
                             .enumerate()
-                            .map(|(i, value)| [(i + 1) as f64, *value])
+                            .filter_map(|(offset, value)| {
+                                value.map(|v| [(start + offset + 1) as f64, v])
+                            })
                             .collect();
-                        let marker_points: PlotPoints = series
-                            .values
-                            .iter()
-                            .enumerate()
-                            .map(|(i, value)| [(i + 1) as f64, *value])
-                            .collect();
+                        // 只有第一段进图例，避免同名分段重复出现在图例里。
+                        let name = if run_index == 0 { series.def.name } else { "" };
                         plot_ui.line(
-                            Line::new(series.def.name, line_points)
+                            Line::new(name, points)
                                 .color(series.def.color)
                                 .width(line_w)
+                                .style(if series.def.dashed {
+                                    LineStyle::dashed_dense()
+                                } else {
+                                    LineStyle::Solid
+                                })
                                 .fill(0.0)
-                                .fill_alpha(0.10),
-                        );
-                        plot_ui.points(
-                            Points::new("", marker_points)
-                                .id((series.def.key, "marker"))
-                                .shape(MarkerShape::Circle)
-                                .radius(marker_r)
-                                .filled(true)
-                                .color(series.def.color),
+                                .fill_alpha(fill_alpha),
                         );
                     }
+                    let markers: PlotPoints = series
+                        .values
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, value)| value.map(|v| [(i + 1) as f64, v]))
+                        .collect();
+                    plot_ui.points(
+                        Points::new("", markers)
+                            .id((series.def.key, "marker"))
+                            .shape(MarkerShape::Circle)
+                            .radius(marker_r)
+                            .filled(true)
+                            .color(series.def.color),
+                    );
                 }
-                ChartKind::Bar => match data.series.as_slice() {
-                    [first, second] => {
-                        let first_chart = make_bar_chart(first, &data.labels, bar_w);
-                        let second_chart =
-                            make_bar_chart(second, &data.labels, bar_w).stack_on(&[&first_chart]);
-                        plot_ui.bar_chart(first_chart);
-                        plot_ui.bar_chart(second_chart);
-                    }
-                    [only] => plot_ui.bar_chart(make_bar_chart(only, &data.labels, bar_w)),
-                    _ => {}
-                },
-            });
-    });
+            })
+        })
+        .inner;
 
-    // X 轴切换放在图表正下方并水平居中，替代原来的“记录序号”轴名。
-    let x_labels: Vec<&str> = XMode::ALL.iter().map(|v| v.label()).collect();
-    let x_w = combo_width(ui, &x_labels, m);
-    let label = "X轴";
+    // 单击数据点：切到表格视图并高亮对应记录（只认准星标附近，点到图例不会误触）。
+    if plot_response.response.clicked() {
+        if let Some(pos) = plot_response.response.interact_pointer_pos() {
+            let x = plot_response.transform.value_from_position(pos).x;
+            let idx = (x.round() as isize - 1)
+                .clamp(0, point_count.saturating_sub(1) as isize) as usize;
+            let hit = data.series.iter().any(|series| {
+                matches!(series.values.get(idx), Some(Some(value)) if plot_response
+                    .transform
+                    .position_from_point(&egui_plot::PlotPoint::new((idx + 1) as f64, *value))
+                    .distance(pos)
+                    <= 12.0)
+            });
+            if hit {
+                if let Some(pick) = data.buckets.get(idx).and_then(|bucket| bucket.pick.clone()) {
+                    app.history_highlight = Some(pick);
+                    app.history_view = HistoryView::Table;
+                    app.history_page = 0;
+                    app.history_size_set = false;
+                }
+            }
+        }
+    }
+
+    // 采样精度与「跳过空白日」放在图表正下方并水平居中，右侧放「重置视图」。
+    let g_labels: Vec<&str> = SampleGranularity::ALL.iter().map(|v| v.label()).collect();
+    let g_w = combo_width(ui, &g_labels, m);
+    let label = "采样精度";
+    let skip_label = "跳过空白日";
+    let skip_w = ui.spacing().icon_width + m.gap + text_width(ui, skip_label, &m.font);
     let content_w = text_width(ui, label, &m.font)
         + m.gap
-        + x_w
+        + g_w
+        + m.gap
+        + skip_w
         + ui.spacing().icon_width
         + 2.0 * m.button_pad.x;
     let left = ((ui.available_width() - content_w) * 0.5).max(0.0);
@@ -1063,14 +1530,20 @@ fn draw_chart(
         ui.add_space(left);
         ui.spacing_mut().item_spacing.x = m.gap;
         ui.label(label);
-        egui::ComboBox::from_id_salt("history_x_mode")
-            .selected_text(x_mode.label())
-            .width(x_w)
+        egui::ComboBox::from_id_salt("history_sample_granularity")
+            .selected_text(app.history_granularity.label())
+            .width(g_w)
             .show_ui(ui, |ui| {
-                for value in XMode::ALL {
-                    ui.selectable_value(x_mode, value, value.label());
+                for value in SampleGranularity::ALL {
+                    ui.selectable_value(&mut app.history_granularity, value, value.label());
                 }
             });
+        ui.checkbox(&mut app.history_skip_empty_buckets, skip_label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("重置视图").clicked() {
+                app.history_reset_zoom = true;
+            }
+        });
     });
 }
 
@@ -1182,19 +1655,14 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         let mut sort_col = app.history_sort_col;
         let mut sort_asc = app.history_sort_asc;
 
-        // 先算出行数据：图表视图的统计卡片行要画在工具栏上方。
-        let date_from = app.history_date_from.trim().to_owned();
-        let date_to = app.history_date_to.trim().to_owned();
+        // 先按方案 / 模式 / 文件筛选；日期范围只作用于图表。
         let filtered: Vec<&HistoryRecord> = app.history_records.iter().filter(|r| {
-            let date = date_key(&r.time);
-            (date_from.is_empty() || date >= date_from.as_str())
-                && (date_to.is_empty() || date <= date_to.as_str())
-                && FILTER_COLS.iter().all(|&idx| match &app.history_filters[idx] {
-                    None => true,
-                    Some(allowed) => allowed.contains(&(COLUMNS[idx].value)(r, 0).display()),
-                })
+            FILTER_COLS.iter().all(|&idx| match &app.history_filters[idx] {
+                None => true,
+                Some(allowed) => allowed.contains(&(COLUMNS[idx].value)(r, 0).display()),
+            })
         }).collect();
-        // 排序键每条记录只取一次，避免比较时反复格式化（文本列会克隆整串时间）。
+        // 表格按表头排序；排序键每条记录只取一次，避免比较时反复格式化（文本列会克隆整串时间）。
         let sort_def = COLUMNS.get(sort_col).unwrap_or(&COLUMNS[0]);
         let mut keyed: Vec<(usize, Cell)> = filtered
             .iter()
@@ -1207,32 +1675,90 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         });
         let rows: Vec<&HistoryRecord> = keyed.into_iter().map(|(i, _)| filtered[i]).collect();
 
-        // 图表视图：统计卡片行在上，Y轴 / 类型 / 筛选工具栏在下。
-        if app.history_view == HistoryView::Chart && !rows.is_empty() {
-            draw_chart_summary(&mut body, &rows, &m);
-            draw_chart_toolbar(
-                &mut body,
-                &mut app.history_y_metric,
-                &mut app.history_chart_kind,
-                &mut app.history_filters,
-                &app.history_records,
-                &mut app.history_date_from,
-                &mut app.history_date_to,
-                &m,
-            );
-        }
-
-        if rows.is_empty() {
+        if filtered.is_empty() {
             body.label("暂无成绩记录（exe 同级目录下未找到 history.jsonl 或文件为空）");
         } else if app.history_view == HistoryView::Chart {
-            draw_chart(
-                &mut body,
-                &rows,
-                app.history_y_metric,
-                &mut app.history_x_mode,
-                app.history_chart_kind,
-                &m,
-            );
+            // 图表：按日期范围过滤后固定按时间升序（日期从左到右递增）。
+            let start_date = app.history_date_preset.start_date();
+            let mut chart_rows: Vec<&HistoryRecord> = filtered
+                .iter()
+                .copied()
+                .filter(|r| match start_date.as_deref() {
+                    None => true,
+                    Some(start) => date_key(&r.time) >= start,
+                })
+                .collect();
+            chart_rows.sort_by(|a, b| a.time.cmp(&b.time));
+
+            if chart_rows.is_empty() {
+                body.label("所选日期范围内暂无成绩记录");
+                if app.history_date_preset != DatePreset::All
+                    && body.button("查看全部记录").clicked()
+                {
+                    app.history_date_preset = DatePreset::All;
+                }
+            } else {
+                // 统计卡片行在上，Y轴 / 类型 / 筛选工具栏在下。
+                draw_chart_summary(&mut body, &chart_rows, &m);
+                draw_chart_toolbar(
+                    &mut body,
+                    &mut app.history_y_metric,
+                    &mut app.history_chart_agg,
+                    &mut app.history_filters,
+                    &app.history_records,
+                    &mut app.history_date_preset,
+                    &m,
+                );
+                // 图表数据按输入签名缓存，避免每帧重新分桶、补齐与字符串分配。
+                let signature = format!(
+                    "{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    app.history_scope,
+                    app.history_filters,
+                    chart_rows.len(),
+                    chart_rows.first().map(|r| r.time.as_str()).unwrap_or(""),
+                    chart_rows.last().map(|r| r.time.as_str()).unwrap_or(""),
+                    app.history_date_preset,
+                    app.history_granularity,
+                    app.history_skip_empty_buckets,
+                    app.history_chart_agg,
+                    app.history_y_metric,
+                );
+                // 切换日期/精度/指标/筛选或数据范围后，自动恢复自适应坐标，
+                // 避免上一次手动缩放的视窗残留。
+                let zoom_id = body.scope_id().with("history_zoom_signature");
+                let prev_signature = body
+                    .ctx()
+                    .memory(|memory| memory.data.get_temp::<String>(zoom_id));
+                if prev_signature.as_deref() != Some(signature.as_str()) {
+                    app.history_reset_zoom = true;
+                    body.ctx().memory_mut(|memory| {
+                        memory.data.insert_temp(zoom_id, signature.clone());
+                    });
+                }
+                let cache_id = body.scope_id().with("history_chart_data");
+                let cached = body
+                    .ctx()
+                    .memory(|memory| memory.data.get_temp::<(String, ChartData)>(cache_id));
+                let data = match cached {
+                    Some((cached_signature, data)) if cached_signature == signature => data,
+                    _ => {
+                        let built = build_chart_data(
+                            &chart_rows,
+                            app.history_y_metric,
+                            app.history_granularity,
+                            app.history_chart_agg,
+                            app.history_skip_empty_buckets,
+                        );
+                        body.ctx().memory_mut(|memory| {
+                            memory.data.insert_temp(cache_id, (signature, built.clone()));
+                        });
+                        built
+                    }
+                };
+                let y_metric = app.history_y_metric;
+                let avg_speed = average_speed(&chart_rows);
+                draw_chart(&mut body, app, &data, y_metric, avg_speed, &m);
+            }
         } else {
             // 分页显示，避免一次构建上千行导致卡顿。
             let page_count = rows.len().div_ceil(PAGE_SIZE).max(1);
@@ -1241,6 +1767,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
             let end = (start + PAGE_SIZE).min(rows.len());
             let page_rows = &rows[start..end];
             let widths = column_widths(ui, page_rows, &m);
+            let highlight = app.history_highlight.clone();
             let filters = &mut app.history_filters;
             let pager_h = m.row_h + body.spacing().item_spacing.y;
             let table_h = (body.available_height() - pager_h).max(m.row_h);
@@ -1325,8 +1852,17 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                                             ui.label((col.value)(rec, idx).display());
                                         });
                                     }
+                                    let resp = row.response();
+                                    // 从图表点击定位过来的行加一层浅色底（画在内容之上、透明度很低）。
+                                    if highlight.as_deref() == Some(row_key(rec).as_str()) {
+                                        resp.ctx.layer_painter(resp.layer_id).rect_filled(
+                                            resp.rect,
+                                            egui::CornerRadius::same(2),
+                                            Color32::from_rgba_unmultiplied(0x5E, 0x93, 0xE0, 40),
+                                        );
+                                    }
                                     // 双击复制整行（Tab 分隔，便于粘贴到 Excel）。
-                                    if row.response().double_clicked() {
+                                    if resp.double_clicked() {
                                         let line = COLUMNS
                                             .iter()
                                             .map(|c| (c.value)(rec, idx).display())
@@ -1555,6 +2091,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mode_column_is_filterable() {
+        assert_eq!(COLUMNS[3].title, "模式");
+        assert!(is_filterable(3), "模式列应带筛选按钮");
+    }
+
+    #[test]
     fn date_range_validation() {
         assert!(is_valid_date("2026-12-22"));
         assert!(!is_valid_date("2026-12-2"));
@@ -1592,7 +2134,7 @@ mod tests {
         ];
         let recs: Vec<HistoryRecord> = lines
             .iter()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| crate::store::history::parse_line(line).unwrap())
             .collect();
         // 只统计早于截止日期的记录，截止日期当天保留。
         assert_eq!(count_before(&recs, "2026-12-20"), 2);
@@ -1635,14 +2177,14 @@ mod tests {
         );
         let recs: Vec<HistoryRecord> = [r1, r2]
             .iter()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| crate::store::history::parse_line(line).unwrap())
             .collect();
-        let values = distinct_values(&COLUMNS[3], &recs);
+        let values = distinct_values(&COLUMNS[4], &recs);
         assert_eq!(values, vec!["a".to_owned(), "b".to_owned()]);
     }
 
     #[test]
-    fn chart_data_by_date_keeps_raw_values() {
+    fn chart_data_buckets_and_aggregates() {
         let mut m1 = crate::model::SessionMetrics::default();
         m1.speed = 60.0;
         m1.accuracy = 90.0;
@@ -1674,28 +2216,217 @@ mod tests {
         ];
         let recs: Vec<HistoryRecord> = lines
             .iter()
-            .map(|line| serde_json::from_str(line).unwrap())
+            .map(|line| crate::store::history::parse_line(line).unwrap())
             .collect();
         let refs: Vec<&HistoryRecord> = recs.iter().collect();
 
-        let by_date = build_chart_data(&refs, YMetric::Speed, XMode::ByDate);
-        assert_eq!(
-            by_date.labels,
-            vec![
-                "2026-12-19".to_owned(),
-                "2026-12-19".to_owned(),
-                "2026-12-20".to_owned()
-            ]
+        // 按天：同一天两条先按“平均”汇总，再与次日各成一个采样点。
+        let by_day = build_chart_data(
+            &refs,
+            YMetric::Speed,
+            SampleGranularity::Day,
+            ChartAgg::Avg,
+            false,
         );
-        assert_eq!(by_date.series.len(), 1);
-        assert_eq!(by_date.series[0].values, vec![60.0, 80.0, 80.0]);
+        let labels: Vec<&str> = by_day.buckets.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, vec!["12-19", "12-20"]);
+        assert_eq!(by_day.series.len(), 1);
+        assert_eq!(by_day.series[0].values, vec![Some(70.0), Some(80.0)]);
 
-        let per_record = build_chart_data(&refs, YMetric::AccuracyKeys, XMode::PerRecord);
-        assert_eq!(
-            per_record.labels,
-            vec!["第1次".to_owned(), "第2次".to_owned(), "第3次".to_owned()]
+        let fastest = build_chart_data(
+            &refs,
+            YMetric::Speed,
+            SampleGranularity::Day,
+            ChartAgg::Fastest,
+            false,
         );
+        assert_eq!(fastest.series[0].values, vec![Some(80.0), Some(80.0)]);
+
+        // 采样精度“次”：每条记录一个点，标签带月日时分（跨天，不省略日期）。
+        let per_record = build_chart_data(
+            &refs,
+            YMetric::AccuracyKeys,
+            SampleGranularity::Record,
+            ChartAgg::Avg,
+            false,
+        );
+        assert_eq!(per_record.buckets[0].label, "12-19 10:00");
         assert_eq!(per_record.series.len(), 2);
         assert_eq!(per_record.series[0].values.len(), 3);
+        assert!(per_record.buckets.iter().all(|b| b.count == 1));
+    }
+
+    #[test]
+    fn chart_data_skip_empty_buckets_connects_sparse_days() {
+        let mut m = crate::model::SessionMetrics::default();
+        m.speed = 60.0;
+        m.accuracy = 100.0;
+        let lines = [
+            crate::store::history::format_line(
+                "2026-12-23 10:00:00",
+                crate::dict::WubiScheme::Wubi86,
+                "a.txt",
+                1,
+                &m,
+            ),
+            crate::store::history::format_line(
+                "2026-12-25 10:00:00",
+                crate::dict::WubiScheme::Wubi86,
+                "b.txt",
+                1,
+                &m,
+            ),
+        ];
+        let recs: Vec<HistoryRecord> = lines
+            .iter()
+            .map(|line| crate::store::history::parse_line(line).unwrap())
+            .collect();
+        let refs: Vec<&HistoryRecord> = recs.iter().collect();
+
+        // 默认补齐空白日，12-24 为 None 使折线断开。
+        let filled = build_chart_data(
+            &refs,
+            YMetric::Speed,
+            SampleGranularity::Day,
+            ChartAgg::Avg,
+            false,
+        );
+        assert_eq!(filled.series[0].values, vec![Some(60.0), None, Some(60.0)]);
+        assert!(filled.buckets.iter().all(|b| b.gap_note.is_none()));
+
+        // 跳过空白日：两个有数据的日期直接相邻，折线可连；悬停注明跨越天数。
+        let skipped = build_chart_data(
+            &refs,
+            YMetric::Speed,
+            SampleGranularity::Day,
+            ChartAgg::Avg,
+            true,
+        );
+        assert_eq!(skipped.buckets.len(), 2);
+        assert_eq!(skipped.series[0].values, vec![Some(60.0), Some(60.0)]);
+        assert_eq!(skipped.buckets[0].gap_note, None);
+        assert_eq!(skipped.buckets[1].gap_note.as_deref(), Some("跳过 1 天"));
+    }
+
+    #[test]
+    fn chart_key_accuracy_weighted_by_key_count_and_skips_none() {
+        let records = vec![
+            HistoryRecord {
+                time: "2026-12-19 10:00:00".to_owned(),
+                correct_count: 10,
+                key_count: 20,
+                accuracy: 100.0,
+                key_accuracy: Some(100.0),
+                ..Default::default()
+            },
+            HistoryRecord {
+                time: "2026-12-19 11:00:00".to_owned(),
+                correct_count: 10,
+                key_count: 60,
+                accuracy: 100.0,
+                key_accuracy: Some(80.0),
+                ..Default::default()
+            },
+            // 零按键（如粘贴上屏）：键准无数据，不应按 0% 拉低曲线。
+            HistoryRecord {
+                time: "2026-12-20 10:00:00".to_owned(),
+                correct_count: 10,
+                key_count: 0,
+                accuracy: 100.0,
+                key_accuracy: None,
+                ..Default::default()
+            },
+        ];
+        let refs: Vec<&HistoryRecord> = records.iter().collect();
+        let data = build_chart_data(
+            &refs,
+            YMetric::AccuracyKeys,
+            SampleGranularity::Day,
+            ChartAgg::Avg,
+            false,
+        );
+        assert_eq!(data.series[1].def.key, "key_accuracy");
+        // (20*100 + 60*80) / 80 = 85；若按字数加权会得到 90。
+        assert_eq!(data.series[1].values, vec![Some(85.0), None]);
+        // 准确率仍按字数加权。
+        assert_eq!(data.series[0].values, vec![Some(100.0), Some(100.0)]);
+
+        assert_eq!(Cell::Empty.display(), "—");
+        assert_eq!(Cell::Empty.compare(&Cell::Num(0.0)), Ordering::Less);
+        assert_eq!(Cell::Num(80.0).compare(&Cell::Empty), Ordering::Greater);
+    }
+
+    #[test]
+    fn bucket_sequence_fills_missing_days() {
+        let days = bucket_sequence("2026-12-19", "2026-12-22", SampleGranularity::Day);
+        assert_eq!(days.len(), 4);
+        assert_eq!(days[1].0, "2026-12-20");
+        assert_eq!(days[1].1, "12-20");
+        let hours = bucket_sequence("2026-12-19 23", "2026-12-20 01", SampleGranularity::Hour);
+        assert_eq!(hours.len(), 3);
+        assert_eq!(hours[2].0, "2026-12-20 01");
+    }
+
+    #[test]
+    fn average_speed_stays_within_record_range() {
+        // 两条记录 speed 60/3s、80/1s，用时加权平均 = 65，落在 [60,80] 内。
+        let records = vec![
+            HistoryRecord {
+                speed: 60.0,
+                seconds: 3.0,
+                correct_count: 3,
+                ..Default::default()
+            },
+            HistoryRecord {
+                speed: 80.0,
+                seconds: 1.0,
+                correct_count: 4,
+                ..Default::default()
+            },
+        ];
+        let refs: Vec<&HistoryRecord> = records.iter().collect();
+        assert_eq!(average_speed(&refs), 65.0);
+        // 即使字段间不自洽（speed 与 correct/seconds 不匹配），参考线也不会越界。
+        assert!(average_speed(&refs) >= 60.0 && average_speed(&refs) <= 80.0);
+    }
+
+    #[test]
+    fn fastest_respects_metric_direction() {
+        // 速度类指标越大越快；码长越小越快。
+        let weights = [1.0, 1.0];
+        assert_eq!(ChartAgg::Fastest.combine(&[3.0, 4.0], &weights, true), 4.0);
+        assert_eq!(ChartAgg::Fastest.combine(&[3.0, 4.0], &weights, false), 3.0);
+        assert_eq!(ChartAgg::Slowest.combine(&[3.0, 4.0], &weights, false), 4.0);
+        // 平均按权重加权：3*1 + 7*3 = 24 / 4 = 6。
+        assert_eq!(ChartAgg::Avg.combine(&[3.0, 7.0], &[1.0, 3.0], true), 6.0);
+    }
+
+    #[test]
+    fn civil_days_round_trip() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        for (y, m, d) in [(1970, 1, 1), (2000, 2, 29), (1999, 12, 31), (2026, 12, 25)] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+    }
+
+    #[test]
+    fn date_presets_cover_expected_ranges() {
+        let today = date_key(&crate::store::history::now_string()).to_owned();
+        assert_eq!(
+            DatePreset::Today.start_date().as_deref(),
+            Some(today.as_str())
+        );
+        assert!(DatePreset::All.start_date().is_none());
+        assert!(DatePreset::LastYear.start_date().unwrap() > date_from_days(days_from_civil(2000, 1, 1)));
+    }
+
+    #[test]
+    fn buckets_group_by_hour_day_week_month() {
+        // 2026-12-21 是周一。
+        let time = "2026-12-21 09:30:00";
+        assert_eq!(bucket_of(time, SampleGranularity::Hour).0, "2026-12-21 09");
+        assert_eq!(bucket_of(time, SampleGranularity::Day).1, "12-21");
+        assert_eq!(bucket_of(time, SampleGranularity::Week).0, "2026-12-21");
+        assert_eq!(bucket_of(time, SampleGranularity::Month).0, "2026-12");
     }
 }

@@ -80,9 +80,9 @@ pub struct Config {
     pub chars_per_segment: usize,
     #[serde(default)]
     pub shuffle: bool,
-    /// 发文前是否去除空格（发文界面“去除空格”开关）。
+    /// 发文前空格处理方式（索引到 push::SPACE_MODES）。
     #[serde(default)]
-    pub remove_spaces: bool,
+    pub space_mode: usize,
     /// 是否记录成绩到 history.jsonl（发文界面“记录成绩”开关）。
     #[serde(default = "default_true")]
     pub record_history: bool,
@@ -164,10 +164,10 @@ pub struct Config {
     /// 窗口是否置顶。
     #[serde(default)]
     pub always_on_top: bool,
-    /// 换段条件是否开启（开启后每段打完按条件处理）。
+    /// 换段方式是否为“条件换段”（开启后每段打完按条件处理）。
     #[serde(default)]
     pub auto_rule_enabled: bool,
-    /// “自动换段”前的单选框：勾选后自动换段才生效（未勾选时打完一段不做任何处理）。
+    /// 非条件换段时：true 自动换段（打完进下一段）/ false 手动换段（按 F4 换段）。
     #[serde(default = "default_true")]
     pub auto_advance: bool,
     /// 条件一指标与阈值（指标1 >= 阈值1）。
@@ -186,9 +186,12 @@ pub struct Config {
     /// 未达条件时的处理方式。
     #[serde(default)]
     pub else_action: ElseAction,
-    /// 发文窗口“符号替换”下拉选中的方式（索引到 push::SYMBOL_MODES）。
+    /// 发文窗口“标点”下拉选中的方式（索引到 push::SYMBOL_MODES）。
     #[serde(default)]
     pub symbol_mode: usize,
+    /// 发文窗口“字符”下拉选中的方式（索引到 push::CHAR_MODES）。
+    #[serde(default)]
+    pub char_mode: usize,
     /// 提示设置的码表卡片列表（放最后，TOML 要求表数组写在标量字段之后）。
     #[serde(default = "default_hint_cards")]
     pub hint_cards: Vec<HintCardCfg>,
@@ -247,7 +250,7 @@ impl Default for Config {
         Self {
             chars_per_segment: 20,
             shuffle: false,
-            remove_spaces: false,
+            space_mode: 0,
             record_history: true,
             mode: Mode::Follow,
             input_mode: InputMode::Split,
@@ -288,6 +291,7 @@ impl Default for Config {
             cond_value2: 0.0,
             else_action: ElseAction::Shuffle,
             symbol_mode: 0,
+            char_mode: 0,
         }
     }
 }

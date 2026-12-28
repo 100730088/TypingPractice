@@ -270,15 +270,26 @@ impl KeyboardHook {
     }
 
     /// 排空按键事件：普通键交给统计器，热键返回给应用执行。
-    pub fn drain(&self, stats: &mut KeyStats) -> Vec<Hotkey> {
+    /// `digits_as_select` 决定数字键是否算“选重”：目标本身是数字时为 false，
+    /// 此时数字键按普通编码键统计（总键数不变，只影响“选重”次数）。
+    pub fn drain(&self, stats: &mut KeyStats, digits_as_select: bool) -> Vec<Hotkey> {
         let mut hotkeys = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
+            let ev = normalize_event(ev, digits_as_select);
             if let KeyEvent::Hotkey(h) = ev {
                 hotkeys.push(h);
             }
             stats.feed(ev);
         }
         hotkeys
+    }
+}
+
+/// 按上下文归一化数字键：当前待输入字不是数字时，数字键不再算选重，按普通键计。
+fn normalize_event(ev: KeyEvent, digits_as_select: bool) -> KeyEvent {
+    match ev {
+        KeyEvent::RepeatSelect if !digits_as_select => KeyEvent::Key,
+        other => other,
     }
 }
 
@@ -357,6 +368,17 @@ mod tests {
         assert_eq!(key_event_from_raw(VK_CAPITAL as u16, 0), None);
         assert_eq!(key_event_from_raw(0xFF, 0), None);
         assert_eq!(key_event_from_raw(0x61, 0), None);
+    }
+
+    #[test]
+    fn digits_become_plain_keys_when_target_is_digit() {
+        // 目标字是数字时，数字键按普通键计；否则保留“选重”。
+        assert_eq!(
+            normalize_event(KeyEvent::RepeatSelect, true),
+            KeyEvent::RepeatSelect
+        );
+        assert_eq!(normalize_event(KeyEvent::RepeatSelect, false), KeyEvent::Key);
+        assert_eq!(normalize_event(KeyEvent::Enter, false), KeyEvent::Enter);
     }
 
     #[test]

@@ -42,6 +42,34 @@ impl WubiScheme {
     }
 }
 
+/// 五笔一级简码（25 个键位对应的常用字，86/98/06 三套方案相同）。
+/// 这些字打一个字母 + 空格即可上屏，理论码长按 1 码计。
+const LEVEL1_SIMPLIFIED: [char; 25] = [
+    '一', '地', '在', '要', '工', '上', '是', '中', '国', '同', '和', '的', '有', '人', '我',
+    '主', '产', '不', '为', '这', '民', '了', '发', '以', '经',
+];
+
+/// 2 码前缀在计数表里的下标（编码只含小写字母，其它字符返回 None）。
+fn prefix2_index(code: &[u8]) -> Option<usize> {
+    if code.len() < 2 {
+        return None;
+    }
+    let a = code[0].wrapping_sub(b'a') as usize;
+    let b = code[1].wrapping_sub(b'a') as usize;
+    (a < 26 && b < 26).then_some(a * 26 + b)
+}
+
+/// 3 码前缀在计数表里的下标（编码只含小写字母，其它字符返回 None）。
+fn prefix3_index(code: &[u8]) -> Option<usize> {
+    if code.len() < 3 {
+        return None;
+    }
+    let a = code[0].wrapping_sub(b'a') as usize;
+    let b = code[1].wrapping_sub(b'a') as usize;
+    let c = code[2].wrapping_sub(b'a') as usize;
+    (a < 26 && b < 26 && c < 26).then_some((a * 26 + b) * 26 + c)
+}
+
 /// 码表一条记录。
 /// 紧凑存储：编码与字根都拼在码表共享的字符串缓冲里，这里只存区间，
 /// 每条 16 字节且不再各自做两次堆分配（三套码表共九万多条，能省下约二十 MB）。
@@ -61,6 +89,9 @@ pub struct WubiTable {
     codes: String,
     /// 全部字根串（PUA 字符）拼在一起。
     roots: String,
+    /// 2 码 / 3 码前缀各自对应多少个不同的字（计数上限 2），用于判断简码前缀是否唯一。
+    prefix2: Vec<u8>,
+    prefix3: Vec<u8>,
     #[allow(dead_code)]
     pub entries: usize,
 }
@@ -76,6 +107,28 @@ impl WubiTable {
     pub fn roots(&self, e: &Entry) -> &str {
         let start = e.roots_start as usize;
         &self.roots[start..start + e.roots_len as usize]
+    }
+
+    /// 某字的最短可输入编码长度（理论码长用）：
+    /// 一级简码 1 码；二 / 三级简码按前缀是否只对应这一个字判定；
+    /// 都不满足时取全码长度（同一字有多条编码时取最短）。码表里没有该字返回 None。
+    fn shortest_code_len(&self, ch: char) -> Option<usize> {
+        let entries = self.by_char.get(&ch)?;
+        if LEVEL1_SIMPLIFIED.contains(&ch) {
+            return Some(1);
+        }
+        let code = entries
+            .iter()
+            .map(|e| self.code(e))
+            .min_by_key(|c| c.len())?;
+        let bytes = code.as_bytes();
+        if prefix2_index(bytes).is_some_and(|i| self.prefix2[i] == 1) {
+            return Some(2);
+        }
+        if prefix3_index(bytes).is_some_and(|i| self.prefix3[i] == 1) {
+            return Some(3);
+        }
+        Some(code.chars().count())
     }
 }
 
@@ -104,9 +157,29 @@ impl TableBuilder {
 
     /// 收尾：条目改成定长 `Box<[Entry]>`、字符串缓冲与哈希表收缩到实际大小，
     /// 去掉 Vec 增长留下的容量冗余和哈希表的空桶（九万多条可省下约 3MB）。
+    /// 同时统计 2 / 3 码前缀对应多少个不同的字，供理论码长判断简码（同一字的多条编码只算一次）。
     fn finish(mut self) -> WubiTable {
+        let mut prefix2 = vec![0u8; 26 * 26];
+        let mut prefix3 = vec![0u8; 26 * 26 * 26];
         let mut by_char: HashMap<char, Box<[Entry]>> = HashMap::with_capacity(self.by_char.len());
         for (ch, list) in self.by_char.drain() {
+            let mut seen2: Vec<usize> = Vec::new();
+            let mut seen3: Vec<usize> = Vec::new();
+            for e in &list {
+                let code = &self.codes[e.code_start as usize..][..e.code_len as usize];
+                if let Some(i) = prefix2_index(code.as_bytes()) {
+                    if !seen2.contains(&i) {
+                        seen2.push(i);
+                        prefix2[i] = (prefix2[i] + 1).min(2);
+                    }
+                }
+                if let Some(i) = prefix3_index(code.as_bytes()) {
+                    if !seen3.contains(&i) {
+                        seen3.push(i);
+                        prefix3[i] = (prefix3[i] + 1).min(2);
+                    }
+                }
+            }
             by_char.insert(ch, list.into_boxed_slice());
         }
         by_char.shrink_to_fit();
@@ -116,6 +189,8 @@ impl TableBuilder {
             by_char,
             codes: self.codes,
             roots: self.roots,
+            prefix2,
+            prefix3,
             entries: self.entries,
         }
     }
@@ -311,7 +386,7 @@ impl Dict {
         }
     }
 
-    /// 理论码长：文本中各字五笔编码长度的平均值。
+    /// 理论码长：文本中各字“最短可输入编码”（含一级 / 二级 / 三级简码）长度的平均值。
     pub fn theoretical_code_length(&self, scheme: WubiScheme, text: &str) -> f64 {
         let Some(table) = self.tables.get(scheme.key()) else {
             return 0.0;
@@ -319,11 +394,9 @@ impl Dict {
         let mut total = 0usize;
         let mut count = 0usize;
         for ch in text.chars() {
-            if let Some(entries) = table.by_char.get(&ch) {
-                if let Some(e) = entries.first() {
-                    total += table.code(e).len();
-                    count += 1;
-                }
+            if let Some(len) = table.shortest_code_len(ch) {
+                total += len;
+                count += 1;
             }
         }
         if count == 0 {
@@ -394,5 +467,27 @@ mod tests {
         // 理论码长可计算（"字的"两字）。
         let len = dict.theoretical_code_length(WubiScheme::Wubi86, "字为");
         assert!(len > 0.0 && len <= 4.0, "理论码长应在合理范围: {}", len);
+        // 一级简码练习按 1 码计，而不是全码的 3~4 码。
+        let level1 = dict.theoretical_code_length(WubiScheme::Wubi86, "一地在要工");
+        assert!((level1 - 1.0).abs() < 1e-9, "一级简码理论码长应为 1: {level1}");
+    }
+
+    #[test]
+    fn theoretical_code_length_uses_simplified_codes() {
+        // 工是一级简码（1 码）；甲/乙共享 2 码前缀，只能用全码（2 位）；
+        // 丙的 3 码前缀唯一（3 码）；丁与丙共享 3 码前缀，只能打全码（4 码）。
+        let text = concat!(
+            "工\t\tg\tU+5DE5\n",
+            "甲\t\tlh\tU+7532\n",
+            "乙\t\tlh\tU+4E59\n",
+            "丙\t\tlhn\tU+4E19\n",
+            "丁\t\tlhnx\tU+4E01\n",
+        );
+        let table = parse_wubi(text);
+        let lens: Vec<usize> = "工甲乙丙丁"
+            .chars()
+            .map(|c| table.shortest_code_len(c).unwrap())
+            .collect();
+        assert_eq!(lens, vec![1, 2, 2, 3, 4]);
     }
 }

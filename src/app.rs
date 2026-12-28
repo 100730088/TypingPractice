@@ -40,17 +40,21 @@ pub struct PushState {
     pub text: String,
     pub chars_per_segment: usize,
     pub shuffle: bool,
-    /// 发文前是否去除空格。
-    pub remove_spaces: bool,
+    /// 发文前空格处理方式（索引到 push::SPACE_MODES）。
+    pub space_mode: usize,
+    /// 发文前字母数字全半角转换方式（索引到 push::CHAR_MODES）。
+    pub char_mode: usize,
+    /// 是否在编辑区实时预览上述处理结果（不修改原文）。
+    pub preview: bool,
     /// 是否记录成绩到 history.jsonl。
     pub record_history: bool,
     pub mode: Mode,
     pub scheme: WubiScheme,
     /// 符号替换方式（索引到 push::SYMBOL_MODES）。
     pub symbol_mode: usize,
-    /// 换段条件：是否开启（未开启时打完后无条件进入下一段）。
+    /// 换段方式为“条件换段”：开启时打完一段按右侧条件处理。
     pub auto_rule_enabled: bool,
-    /// “自动换段”前的单选框：未勾选时打完一段不做任何处理。
+    /// 非条件换段时：true 为自动换段（打完进入下一段），false 为手动换段（按 F4 换段）。
     pub auto_advance: bool,
     pub cond_metric1: ConditionMetric,
     pub cond_value1: f64,
@@ -81,7 +85,9 @@ impl PushState {
             text: String::new(),
             chars_per_segment: cfg.chars_per_segment,
             shuffle: cfg.shuffle,
-            remove_spaces: cfg.remove_spaces,
+            space_mode: cfg.space_mode,
+            char_mode: cfg.char_mode,
+            preview: false,
             record_history: cfg.record_history,
             mode: cfg.mode,
             scheme: cfg.scheme,
@@ -313,20 +319,24 @@ pub struct TypingApp {
     pub history_sort_asc: bool,
     /// 成绩查询各列允许的值（None 表示不过滤），下标对应 ui::history::COLUMNS。
     pub history_filters: Vec<Option<Vec<String>>>,
-    /// 成绩查询日期区间筛选的起始日期（空 = 不限，格式 YYYY-MM-DD）。
-    pub history_date_from: String,
-    /// 成绩查询日期区间筛选的结束日期（空 = 不限）。
-    pub history_date_to: String,
+    /// 成绩查询图表的日期范围（今天 / 最近三天 / 最近一个月 / 最近一年 / 全部）。
+    pub history_date_preset: crate::ui::history::DatePreset,
     /// 成绩查询表格当前页（0 起，每页 table::PAGE_SIZE 行）。
     pub history_page: usize,
     /// 成绩查询正文视图：表格 / 图表。
     pub history_view: crate::ui::history::HistoryView,
     /// 成绩查询图表 Y 轴指标组合。
     pub history_y_metric: crate::ui::history::YMetric,
-    /// 成绩查询图表 X 轴模式：每次 / 日期区间。
-    pub history_x_mode: crate::ui::history::XMode,
-    /// 成绩查询图表类型：折线 / 条形。
-    pub history_chart_kind: crate::ui::history::ChartKind,
+    /// 成绩查询图表的采样精度：次 / 小时 / 天 / 周 / 月。
+    pub history_granularity: crate::ui::history::SampleGranularity,
+    /// 是否跳过没有记录的采样区间，让折线跨越空白日直接相连。
+    pub history_skip_empty_buckets: bool,
+    /// 成绩查询图表同一采样区间内多条记录的汇总方式：平均 / 最快 / 最慢。
+    pub history_chart_agg: crate::ui::history::ChartAgg,
+    /// 图表点击数据点后要在表格中高亮的行（time|file|segment）。
+    pub history_highlight: Option<String>,
+    /// 图表「重置视图」请求：下一帧恢复自适应坐标。
+    pub history_reset_zoom: bool,
     /// 成绩查询窗口尺寸是否已按内容计算并设置。
     pub history_size_set: bool,
     /// 清理记录后下一帧按剩余记录数重设成绩查询窗口尺寸。
@@ -454,13 +464,15 @@ impl TypingApp {
             history_sort_col: crate::ui::history::DEFAULT_SORT_COL,
             history_sort_asc: false,
             history_filters: Vec::new(),
-            history_date_from: String::new(),
-            history_date_to: String::new(),
+            history_date_preset: crate::ui::history::DatePreset::LastYear,
             history_page: 0,
             history_view: crate::ui::history::HistoryView::Chart,
             history_y_metric: crate::ui::history::YMetric::Speed,
-            history_x_mode: crate::ui::history::XMode::PerRecord,
-            history_chart_kind: crate::ui::history::ChartKind::Line,
+            history_granularity: crate::ui::history::SampleGranularity::Day,
+            history_skip_empty_buckets: true,
+            history_chart_agg: crate::ui::history::ChartAgg::Avg,
+            history_highlight: None,
+            history_reset_zoom: false,
             history_size_set: false,
             history_resize_pending: false,
             show_cleanup: false,
@@ -1060,13 +1072,12 @@ impl TypingApp {
 
     /// 启动发文：按当前设置生成段落列表，进入打字界面。成功返回 true。
     fn start_session(&mut self, kind: StartKind) -> bool {
-        let mut normalized = crate::model::text::normalize(&self.push.text);
-        if self.push.remove_spaces {
-            normalized.retain(|c| !c.is_whitespace());
-        }
-        if self.push.symbol_mode != 0 {
-            push::apply_symbols(&mut normalized, self.push.symbol_mode);
-        }
+        let mut normalized = push::transform_text(
+            &self.push.text,
+            self.push.space_mode,
+            self.push.symbol_mode,
+            self.push.char_mode,
+        );
         if self.push.shuffle {
             let mut chars: Vec<char> = normalized.chars().collect();
             crate::model::text::shuffle(&mut chars);
@@ -1089,7 +1100,8 @@ impl TypingApp {
         // 同步配置。
         self.cfg.chars_per_segment = self.push.chars_per_segment;
         self.cfg.shuffle = self.push.shuffle;
-        self.cfg.remove_spaces = self.push.remove_spaces;
+        self.cfg.space_mode = self.push.space_mode;
+        self.cfg.char_mode = self.push.char_mode;
         self.cfg.record_history = self.push.record_history;
         self.cfg.mode = self.push.mode;
         self.cfg.scheme = self.push.scheme;
@@ -1242,17 +1254,21 @@ impl TypingApp {
 
     /// 当前会话完成：记录成绩，按“换段条件”决定进入下一段或按“否则”处理当前段。
     fn finish_segment(&mut self) {
-        let _ = self.hook.drain(&mut self.keys);
+        let digits_as_select = self.digits_as_select();
+        let _ = self.hook.drain(&mut self.keys, digits_as_select);
         let Some(session) = &self.session else {
             return;
         };
         // 只有逐字全对时才会产生 Finish（有错字时会先暂停等待重打），直接记账。
         let metrics = SessionMetrics::compute(session, &self.keys, self.theory_code_length);
+        // 时间只取一次：写盘行与界面里本轮记录保持同一时刻。
+        let time = crate::store::history::now_string();
         // 记住本段速度：进入下一段且尚未开始输入时，状态栏胶囊沿用它而不是显示 0。
         self.last_speed = metrics.speed as f32;
         self.last_metrics = Some(metrics.clone());
         if self.push.record_history {
             if let Err(e) = crate::store::history::append_record(
+                &time,
                 self.push.scheme,
                 &self.current_file,
                 session.segment,
@@ -1262,7 +1278,7 @@ impl TypingApp {
             }
         }
         // 条件换段：按“或/且”合并两个条件决定是否换段；
-        // 自动换段：只有前面的单选框勾选才换段，未勾选时打完一段什么都不做。
+        // 自动换段：打完直接进入下一段；手动换段：停留在当前段，等待 F4 换段。
         let advance = if self.push.auto_rule_enabled {
             let v1 = self.push.cond_metric1.value(&metrics);
             let v2 = self.push.cond_metric2.value(&metrics);
@@ -1274,7 +1290,7 @@ impl TypingApp {
         };
         let record = ScoreRecord {
             metrics,
-            time: crate::store::history::now_string(),
+            time,
             segment: session.segment,
         };
         self.records.push(record);
@@ -1293,7 +1309,7 @@ impl TypingApp {
             }
             return;
         }
-        // 未换段时只有“条件换段”才按“否则”动作处理；“自动换段”未勾选单选框时什么都不做。
+        // 未换段时只有“条件换段”才按“否则”动作处理；手动换段什么都不做，等待 F4。
         if self.push.auto_rule_enabled {
             match self.push.else_action {
                 ElseAction::Shuffle => {
@@ -1344,8 +1360,11 @@ impl TypingApp {
         };
         if session.input_count() > 0 {
             let metrics = SessionMetrics::compute(session, &self.keys, self.theory_code_length);
+            // 时间只取一次：写盘行与界面里本轮记录保持同一时刻。
+            let time = crate::store::history::now_string();
             if self.push.record_history {
                 if let Err(e) = crate::store::history::append_record(
+                    &time,
                     self.push.scheme,
                     &self.current_file,
                     session.segment,
@@ -1358,7 +1377,7 @@ impl TypingApp {
             self.last_metrics = Some(metrics.clone());
             self.records.push(ScoreRecord {
                 metrics,
-                time: crate::store::history::now_string(),
+                time,
                 segment: session.segment,
             });
         }
@@ -1371,6 +1390,14 @@ impl TypingApp {
         self.keys.reset();
         self.compare_follow_pending = true;
         self.finish_handled = true;
+    }
+
+    /// 数字键是否按“选重”统计：跟打/盲打且当前待输入字不是数字时才视为选重。
+    /// 文章里的数字本身就是要输入的内容、自由模式没有目标字，一律按普通键计。
+    fn digits_as_select(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| {
+            s.mode != Mode::Free && !s.current_char().is_some_and(|c| c.is_ascii_digit())
+        })
     }
 
     /// 开始 / 暂停切换（状态栏图标与 F10 共用）：
@@ -1454,6 +1481,10 @@ impl TypingApp {
         self.history_records = crate::store::history::load_records();
         self.history_scope = crate::ui::history::HistoryScope::All;
         self.history_view = crate::ui::history::HistoryView::Chart;
+        // 每次打开图表默认回到“最近一年 / 按天”。
+        self.history_date_preset = crate::ui::history::DatePreset::LastYear;
+        self.history_granularity = crate::ui::history::SampleGranularity::Day;
+        self.history_highlight = None;
         self.show_history = true;
     }
 
@@ -1492,10 +1523,9 @@ impl TypingApp {
         self.history_sort_col = crate::ui::history::DEFAULT_SORT_COL;
         self.history_sort_asc = false;
         self.history_filters.clear();
-        self.history_date_from.clear();
-        self.history_date_to.clear();
         self.history_page = 0;
         self.history_view = crate::ui::history::HistoryView::Table;
+        self.history_highlight = None;
         self.history_size_set = false;
         self.show_history = true;
     }
@@ -1740,7 +1770,8 @@ impl eframe::App for TypingApp {
         self.poll_background(&ctx);
         // 编码选择 / 发文五笔方案切换后按需重新加载对应码表。
         self.sync_dict();
-        let raw_hotkeys = self.hook.drain(&mut self.keys);
+        let digits_as_select = self.digits_as_select();
+        let raw_hotkeys = self.hook.drain(&mut self.keys, digits_as_select);
         // 子窗口获得焦点时，物理 ESC 属于“关闭子窗口”，不能再触发主窗口的暂停/最小化。
         let root_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         for hotkey in raw_hotkeys {

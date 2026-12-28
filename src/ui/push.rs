@@ -18,7 +18,11 @@ fn viewport_id() -> ViewportId {
 }
 
 /// 符号替换下拉选项。
-pub const SYMBOL_MODES: [&str; 4] = ["不处理", "标点转英文", "标点转中文", "去除标点"];
+pub const SYMBOL_MODES: [&str; 4] = ["不处理", "转英文", "转中文", "去除"];
+/// 字符（字母数字）全半角下拉选项。
+pub const CHAR_MODES: [&str; 3] = ["不处理", "转全角", "转半角"];
+/// 空格处理下拉选项。
+pub const SPACE_MODES: [&str; 4] = ["不处理", "转全角", "转半角", "去除"];
 
 use crate::ui::chrome::{text_width, OUTER_BG};
 const SEARCH_BG: Color32 = Color32::from_rgb(0xF4, 0xF4, 0xF4);
@@ -97,6 +101,14 @@ fn combo_width<'a>(ui: &Ui, options: impl Iterator<Item = &'a str>, m: &Metrics)
         + m.icon_spacing
 }
 
+fn prefixed_combo_width(ui: &Ui, prefix: &str, labels: &[&str], m: &Metrics) -> f32 {
+    let texts: Vec<String> = labels.iter().map(|s| format!("{prefix}{s}")).collect();
+    max_text_width(ui, texts.iter().map(|s| s.as_str()), &m.font)
+        + 2.0 * m.button_pad.x
+        + m.icon_w
+        + m.icon_spacing
+}
+
 fn check_button_width(ui: &Ui, label: &str, m: &Metrics) -> f32 {
     m.icon_w + m.row_text_pad + text_width(ui, label, &m.font) + 2.0 * m.button_pad.x
 }
@@ -143,7 +155,8 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         // 下方选择项与数值随时同步到配置，退出时持久化。
         app.cfg.chars_per_segment = app.push.chars_per_segment;
         app.cfg.shuffle = app.push.shuffle;
-        app.cfg.remove_spaces = app.push.remove_spaces;
+        app.cfg.space_mode = app.push.space_mode;
+        app.cfg.char_mode = app.push.char_mode;
         app.cfg.record_history = app.push.record_history;
         app.cfg.mode = app.push.mode;
         app.cfg.scheme = app.push.scheme;
@@ -178,13 +191,29 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         body_ui.spacing_mut().item_spacing = egui::vec2(m.gap, m.gap);
         body_ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
 
-        let bottom_h = m.row_h + m.gap + m.row_h + m.gap + m.btn_h;
+        // 只有“条件换段”才显示换段条件行；自动/手动换段时隐藏，上方编辑区占用其高度。
+        let show_cond = app.push.auto_rule_enabled;
+        let cond_row_h = if show_cond { m.row_h + m.gap } else { 0.0 };
+        let bottom_h = m.row_h + m.gap + cond_row_h + m.btn_h;
         let min_top_h = m.search_h + m.inner_gap + m.list_row_h * 4.0 + 2.0 * m.panel_pad;
         let top_h = (body_ui.available_height() - bottom_h).max(min_top_h);
 
-        draw_top(app, &mut body_ui, top_h, &m);
+        let min_list_w = max_text_width(&body_ui, ["剪切板", "搜索"].into_iter(), &m.font)
+            + 2.0 * m.row_text_pad
+            + m.scroll_allow;
+        let right_need =
+            editor_controls_width(&body_ui, &m) + 2.0 * m.panel_pad;
+        let (widest, _) = app.push.list_widths(&body_ui, &m.font, &app.push.list_filter);
+        let preferred_list_w = widest + 2.0 * m.row_text_pad + m.scroll_allow;
+        // 初始宽度：容纳最长文件名（同时不超过右侧所需宽度的一半，超长名走横向滚动）。
+        let list_need = preferred_list_w
+            .clamp(min_list_w, (right_need * 0.5).max(min_list_w));
+        draw_top(app, &mut body_ui, top_h, &m, right_need);
         let stats_w = draw_stats_row(app, &mut body_ui, &m);
-        let cond_w = draw_condition_row(app, &mut body_ui, &m);
+        let cond_w = condition_row_content_width(&body_ui, app, &m);
+        if show_cond {
+            draw_condition_row(app, &mut body_ui, &m);
+        }
         draw_button_row(app, &mut body_ui, &m);
 
         // 首帧已绘制，显示窗口（命令在本帧 swap_buffers 后生效）。
@@ -192,7 +221,10 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
             app.push_window_shown = true;
             if !close_requested {
                 // 窗口宽度按最长一行的内容宽度（含“自动换段”那一行）计算，避免多余留白。
-                let width = (stats_w.max(cond_w) + 2.0 * m.body_pad + 2.0).ceil();
+                let content_w = stats_w
+                    .max(cond_w)
+                    .max(list_need + m.pane_gap + right_need);
+                let width = (content_w + 2.0 * m.body_pad + 2.0).ceil();
                 vctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
                     width,
                     PUSH_HEIGHT,
@@ -208,7 +240,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
 }
 
 /// 上半区：左侧列表（剪切板 + 文章）+ 右侧可编辑文本区，占满 top_h。
-fn draw_top(app: &mut TypingApp, ui: &mut Ui, top_h: f32, m: &Metrics) {
+fn draw_top(app: &mut TypingApp, ui: &mut Ui, top_h: f32, m: &Metrics, right_need: f32) {
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), top_h),
         Sense::hover(),
@@ -220,7 +252,9 @@ fn draw_top(app: &mut TypingApp, ui: &mut Ui, top_h: f32, m: &Metrics) {
     let min_list_w = max_text_width(ui, ["剪切板", "搜索"].into_iter(), &m.font)
         + 2.0 * m.row_text_pad
         + m.scroll_allow;
-    let max_list_w = ((rect.width() - m.pane_gap) / 3.0).max(min_list_w);
+    let max_list_by_third = ((rect.width() - m.pane_gap) / 3.0).max(min_list_w);
+    let max_list_by_right = (rect.width() - m.pane_gap - right_need).max(min_list_w);
+    let max_list_w = max_list_by_third.min(max_list_by_right);
     let preferred = widest + 2.0 * m.row_text_pad + m.scroll_allow;
     let list_w = preferred.clamp(min_list_w, max_list_w);
 
@@ -345,8 +379,8 @@ fn draw_article_list(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) 
     }
 }
 
-/// 右侧文本区：顶部内容搜索框，下方可直接编辑，字号比界面默认大 1。
-/// 搜索框有内容时，文本区中所有匹配项以黄底高亮。
+/// 右侧文本区：顶部内容搜索框，下方可直接编辑，字号比界面默认大 1，
+/// 底部为空格 / 标点 / 字符处理下拉与原文/预览切换胶囊。搜索框有内容时，文本区中所有匹配项以黄底高亮。
 fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
     draw_panel_frame(ui, rect);
     let inner = rect.shrink(m.panel_pad);
@@ -366,10 +400,68 @@ fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
             .desired_width(f32::INFINITY),
     );
 
+    // —— 底部处理方式下拉 ——
+    let controls_rect = Rect::from_min_max(
+        Pos2::new(inner.left(), inner.max.y - m.row_h),
+        inner.max,
+    );
+    let space_w = prefixed_combo_width(ui, "空格：", &SPACE_MODES, m);
+    let symbol_w = prefixed_combo_width(ui, "标点：", &SYMBOL_MODES, m);
+    let char_w = prefixed_combo_width(ui, "字符：", &CHAR_MODES, m);
+    let mut controls_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(controls_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    controls_ui.spacing_mut().item_spacing.x = m.gap;
+
+    let cur_space = SPACE_MODES[app.push.space_mode.min(SPACE_MODES.len() - 1)];
+    egui::ComboBox::from_id_salt("push_space_mode")
+        .selected_text(format!("空格：{cur_space}"))
+        .width(space_w)
+        .show_ui(&mut controls_ui, |ui| {
+            for (i, label) in SPACE_MODES.iter().enumerate() {
+                ui.selectable_value(&mut app.push.space_mode, i, *label);
+            }
+        });
+
+    let cur = SYMBOL_MODES[app.push.symbol_mode.min(SYMBOL_MODES.len() - 1)];
+    egui::ComboBox::from_id_salt("push_symbol_mode")
+        .selected_text(format!("标点：{cur}"))
+        .width(symbol_w)
+        .show_ui(&mut controls_ui, |ui| {
+            for (i, label) in SYMBOL_MODES.iter().enumerate() {
+                ui.selectable_value(&mut app.push.symbol_mode, i, *label);
+            }
+        });
+
+    let cur_char = CHAR_MODES[app.push.char_mode.min(CHAR_MODES.len() - 1)];
+    egui::ComboBox::from_id_salt("push_char_mode")
+        .selected_text(format!("字符：{cur_char}"))
+        .width(char_w)
+        .show_ui(&mut controls_ui, |ui| {
+            for (i, label) in CHAR_MODES.iter().enumerate() {
+                ui.selectable_value(&mut app.push.char_mode, i, *label);
+            }
+        });
+
+    controls_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        draw_preview_switch(ui, app, m);
+    });
+
+    let mut preview_text = app.push.preview.then(|| {
+        transform_text(
+            &app.push.text,
+            app.push.space_mode,
+            app.push.symbol_mode,
+            app.push.char_mode,
+        )
+    });
+
     // —— 文本编辑区 ——
     let editor_rect = Rect::from_min_max(
         Pos2::new(inner.left(), search_rect.max.y + m.inner_gap),
-        inner.max,
+        Pos2::new(inner.right(), controls_rect.top() - m.inner_gap),
     );
     let mut editor_ui = ui.new_child(
         UiBuilder::new()
@@ -433,16 +525,29 @@ fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
                 ui.fonts_mut(|f| f.layout_job(job))
             };
 
-            egui::TextEdit::multiline(&mut app.push.text)
-                .id(editor_id)
-                .font(editor_font.clone())
-                .frame(egui::Frame::NONE)
-                .margin(edit_margin)
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows)
-                .lock_focus(true)
-                .layouter(&mut layouter)
-                .show(ui);
+            if let Some(preview) = preview_text.as_mut() {
+                egui::TextEdit::multiline(preview)
+                    .id(editor_id)
+                    .font(editor_font.clone())
+                    .frame(egui::Frame::NONE)
+                    .margin(edit_margin)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows)
+                    .interactive(false)
+                    .layouter(&mut layouter)
+                    .show(ui);
+            } else {
+                egui::TextEdit::multiline(&mut app.push.text)
+                    .id(editor_id)
+                    .font(editor_font.clone())
+                    .frame(egui::Frame::NONE)
+                    .margin(edit_margin)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(rows)
+                    .lock_focus(true)
+                    .layouter(&mut layouter)
+                    .show(ui);
+            }
         });
 }
 
@@ -483,7 +588,7 @@ fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// 第一行：总字数 / 五笔方案 / 打字模式 / 每段字数 / 去除空格 / 符号替换 / 不处理。
+/// 第一行：总字数 / 五笔方案 / 打字模式 / 每段字数 / 换段方式胶囊（最右）。
 /// 返回该行内容的自然宽度（用于计算窗口宽度）。
 fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
     let count = app.push.text.chars().filter(|c| !c.is_whitespace()).count();
@@ -491,9 +596,7 @@ fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
     let seg_label_w = text_width(ui, "每段字数：", &m.font);
     let scheme_w = combo_width(ui, WubiScheme::ALL.iter().map(|s| s.label()), m);
     let mode_w = combo_width(ui, Mode::ALL.iter().map(|x| x.label()), m);
-    let symbol_w = combo_width(ui, SYMBOL_MODES.iter().copied(), m);
-    let symbol_btn_w = button_width(ui, "符号替换：", m);
-    let remove_w = check_button_width(ui, "去除空格", m);
+    let switch_w = switch_width(ui, m);
     // 每段字数的数值框宽度：随位数变化，最少容纳 3 位数。
     let seg_w = (text_width(ui, &format!("{}", app.push.chars_per_segment), &m.font)
         + 2.0 * m.button_pad.x)
@@ -556,42 +659,7 @@ fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
             });
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let cur = SYMBOL_MODES[app.push.symbol_mode.min(SYMBOL_MODES.len() - 1)];
-            egui::ComboBox::from_id_salt("push_symbol_mode")
-                .selected_text(cur)
-                .width(symbol_w)
-                .show_ui(ui, |ui| {
-                    for (i, label) in SYMBOL_MODES.iter().enumerate() {
-                        ui.selectable_value(&mut app.push.symbol_mode, i, *label);
-                    }
-                });
-
-            if ui
-                .add_sized(
-                    [symbol_btn_w, m.small_btn_h],
-                    egui::Button::new("符号替换："),
-                )
-                .clicked()
-            {
-                let mode = app.push.symbol_mode;
-                if mode != 0 {
-                    apply_symbols(&mut app.push.text, mode);
-                }
-            }
-
-            if check_button(
-                ui,
-                "去除空格",
-                &app.push.remove_spaces,
-                remove_w,
-                m.small_btn_h,
-                m,
-            )
-            .on_hover_text("选中后，点击“分段练习/练习全文”时先去除空格再发文")
-            .clicked()
-            {
-                app.push.remove_spaces = !app.push.remove_spaces;
-            }
+            draw_switch(ui, app, m);
         });
     });
 
@@ -605,15 +673,13 @@ fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
         + seg_label_w
         + seg_w
         + m.gap
-        + remove_w
-        + m.gap
-        + symbol_btn_w
-        + m.gap
-        + symbol_w
+        + switch_w
 }
 
-/// 换段方式胶囊的两个选项：自动换段（无条件）/ 条件换段（按右侧条件处理）。
-const SWITCH_LABELS: [&str; 2] = ["自动换段", "条件换段"];
+/// 换段方式胶囊的三个选项：自动换段（无条件进入下一段）/ 手动换段（按 F4 换段）/ 条件换段。
+const SWITCH_LABELS: [&str; 3] = ["自动换段", "手动换段", "条件换段"];
+/// 预览方式胶囊的两个选项：原文 / 预览。
+const PREVIEW_LABELS: [&str; 2] = ["原文", "预览"];
 
 /// 换段方式胶囊选中段的底色：比主强调色浅一些。
 const SWITCH_ACCENT: Color32 = Color32::from_rgb(0x5E, 0x93, 0xE0);
@@ -630,29 +696,72 @@ fn fixed_label(ui: &mut Ui, text: &str, width: f32, height: f32, m: &Metrics) {
     );
 }
 
-/// 换段方式胶囊两段的宽度（左段内嵌单选框，需额外容纳方框）。
-fn switch_segment_widths(ui: &Ui, m: &Metrics) -> (f32, f32) {
+/// 换段方式胶囊三段的宽度。
+fn switch_segment_widths(ui: &Ui, m: &Metrics) -> [f32; 3] {
     let pad = crate::app::SEG_TEXT_PAD;
-    let auto_w =
-        (text_width(ui, SWITCH_LABELS[0], &m.font) + 2.0 * pad + m.icon_w + 4.0).round();
-    let cond_w = (text_width(ui, SWITCH_LABELS[1], &m.font) + 2.0 * pad).round();
-    (auto_w, cond_w)
+    SWITCH_LABELS.map(|label| (text_width(ui, label, &m.font) + 2.0 * pad).round())
 }
 
 fn switch_width(ui: &Ui, m: &Metrics) -> f32 {
-    let (w1, w2) = switch_segment_widths(ui, m);
-    w1 + w2 + 2.0 * crate::app::SEG_PAD
+    switch_segment_widths(ui, m).into_iter().sum::<f32>() + 2.0 * crate::app::SEG_PAD
 }
 
-/// 换段方式胶囊：左段「自动换段」内嵌单选框（点方框切换单选框，点文字切到自动换段），
-/// 右段「条件换段」按右侧条件处理。
-fn draw_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
+/// 当前换段方式：0 自动换段 / 1 手动换段 / 2 条件换段。
+fn advance_mode(app: &TypingApp) -> usize {
+    if app.push.auto_rule_enabled {
+        2
+    } else if app.push.auto_advance {
+        0
+    } else {
+        1
+    }
+}
+
+fn set_advance_mode(app: &mut TypingApp, mode: usize) {
+    match mode {
+        0 => {
+            app.push.auto_rule_enabled = false;
+            app.push.auto_advance = true;
+        }
+        1 => {
+            app.push.auto_rule_enabled = false;
+            app.push.auto_advance = false;
+        }
+        _ => app.push.auto_rule_enabled = true,
+    }
+}
+
+/// 胶囊内文字的垂直视觉居中位置：中文字形在行高框内略偏下，需上移约行高的 5%。
+fn capsule_text_center(seg: Rect, m: &Metrics) -> Pos2 {
+    Pos2::new(seg.center().x.round(), seg.center().y - m.line_h * 0.05)
+}
+
+fn preview_switch_segment_widths(ui: &Ui, m: &Metrics) -> (f32, f32) {
+    let pad = crate::app::SEG_TEXT_PAD;
+    let w1 = (text_width(ui, PREVIEW_LABELS[0], &m.font) + 2.0 * pad).round();
+    let w2 = (text_width(ui, PREVIEW_LABELS[1], &m.font) + 2.0 * pad).round();
+    (w1, w2)
+}
+
+/// 编辑区底部控件行所需宽度（空格/标点/字符下拉 + 原文/预览胶囊 + 间距）。
+fn editor_controls_width(ui: &Ui, m: &Metrics) -> f32 {
+    let space_w = prefixed_combo_width(ui, "空格：", &SPACE_MODES, m);
+    let symbol_w = prefixed_combo_width(ui, "标点：", &SYMBOL_MODES, m);
+    let char_w = prefixed_combo_width(ui, "字符：", &CHAR_MODES, m);
+    let (w1, w2) = preview_switch_segment_widths(ui, m);
+    let preview_w = w1 + w2 + 2.0 * crate::app::SEG_PAD;
+    space_w + symbol_w + char_w + preview_w + 3.0 * m.gap
+}
+
+/// 预览方式胶囊：左段「原文」，右段「预览」，点哪段切到哪段。
+fn draw_preview_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
     let font = m.font.clone();
-    let (w1, w2) = switch_segment_widths(ui, m);
+    let (w1, w2) = preview_switch_segment_widths(ui, m);
     let pad = crate::app::SEG_PAD;
     let seg_h = m.line_h;
     let total_h = seg_h + 2.0 * pad;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w1 + w2 + 2.0 * pad, total_h), Sense::hover());
+    let total_w = w1 + w2 + 2.0 * pad;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
     let painter = ui.painter().clone();
     painter.rect_filled(
         rect,
@@ -668,69 +777,103 @@ fn draw_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
         Pos2::new(left.right(), left.top()),
         Vec2::new(w2, seg_h),
     );
-    let cond = app.push.auto_rule_enabled;
-    let left_resp = ui.interact(left, ui.scope_id().with("push_switch_auto"), Sense::click());
-    let right_resp = ui.interact(right, ui.scope_id().with("push_switch_cond"), Sense::click());
-    if !cond {
+    let preview = app.push.preview;
+    let left_resp = ui.interact(left, ui.scope_id().with("push_preview_original"), Sense::click());
+    let right_resp = ui.interact(right, ui.scope_id().with("push_preview_preview"), Sense::click());
+    if !preview {
         painter.rect_filled(left, radius, SWITCH_ACCENT);
     } else if left_resp.hovered() {
         painter.rect_filled(left, radius, Color32::from_gray(238));
     }
-    if cond {
+    if preview {
         painter.rect_filled(right, radius, SWITCH_ACCENT);
     } else if right_resp.hovered() {
         painter.rect_filled(right, radius, Color32::from_gray(238));
     }
 
-    // 左段：方框 + 文字整体居中，方框可单独点击切换单选框。
-    let box_sz = m.icon_w;
-    let box_gap = 4.0;
-    let content_w = box_sz + box_gap + text_width(ui, SWITCH_LABELS[0], &font);
-    let start_x = (left.center().x - content_w * 0.5).round();
-    // 垂直方向用精确中心，避免四舍五入造成文字看起来没有居中。
-    let cy = left.center().y;
-    let box_rect = Rect::from_center_size(
-        Pos2::new(start_x + box_sz * 0.5, cy),
-        Vec2::splat(box_sz),
-    );
-    let box_resp = ui
-        .interact(
-            box_rect.expand(2.0),
-            ui.scope_id().with("push_switch_check"),
-            Sense::click(),
-        )
-        .on_hover_text("勾选后打完一段自动进入下一段；不勾选时打完一段什么都不做");
-    paint_check_box(&painter, box_rect, app.push.auto_advance);
-    let auto_color = if cond { Color32::from_gray(90) } else { Color32::WHITE };
+    let left_color = if preview { Color32::from_gray(90) } else { Color32::WHITE };
+    let right_color = if preview { Color32::WHITE } else { Color32::from_gray(90) };
     painter.text(
-        Pos2::new(box_rect.right() + box_gap, cy),
-        Align2::LEFT_CENTER,
-        SWITCH_LABELS[0],
-        font.clone(),
-        auto_color,
-    );
-    let cond_color = if cond { Color32::WHITE } else { Color32::from_gray(90) };
-    painter.text(
-        Pos2::new(right.center().x.round(), cy),
+        capsule_text_center(left, m),
         Align2::CENTER_CENTER,
-        SWITCH_LABELS[1],
+        PREVIEW_LABELS[0],
+        font.clone(),
+        left_color,
+    );
+    painter.text(
+        capsule_text_center(right, m),
+        Align2::CENTER_CENTER,
+        PREVIEW_LABELS[1],
         font,
-        cond_color,
+        right_color,
     );
 
-    if box_resp.clicked() {
-        app.push.auto_advance = !app.push.auto_advance;
-    } else if left_resp.clicked() {
-        app.push.auto_rule_enabled = false;
+    if left_resp.clicked() {
+        app.push.preview = false;
     }
     if right_resp.clicked() {
-        app.push.auto_rule_enabled = true;
+        app.push.preview = true;
     }
 }
 
-/// 第二行：换段方式（自动换段内嵌单选框 / 条件换段）/ 条件一 / 或且 / 条件二 / 否则 动作。
-/// 返回该行内容的自然宽度（用于计算窗口宽度）。
-fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
+/// 换段方式胶囊：自动换段 / 手动换段 / 条件换段，点哪段切到哪段。
+fn draw_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
+    let font = m.font.clone();
+    let widths = switch_segment_widths(ui, m);
+    let pad = crate::app::SEG_PAD;
+    let seg_h = m.line_h;
+    let total_h = seg_h + 2.0 * pad;
+    let total_w: f32 = widths.iter().sum::<f32>() + 2.0 * pad;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((total_h * 0.5) as u8),
+        Color32::from_gray(226),
+    );
+    let radius = CornerRadius::same((seg_h * 0.5) as u8);
+    let selected = advance_mode(app);
+    let mut x = rect.left() + pad;
+    let mut clicked = None;
+    for (i, w) in widths.into_iter().enumerate() {
+        let seg = Rect::from_min_size(
+            Pos2::new(x, rect.top() + pad),
+            Vec2::new(w, seg_h),
+        );
+        x += w;
+        let resp = ui.interact(
+            seg,
+            ui.scope_id().with(("push_switch_seg", i)),
+            Sense::click(),
+        );
+        if i == selected {
+            painter.rect_filled(seg, radius, SWITCH_ACCENT);
+        } else if resp.hovered() {
+            painter.rect_filled(seg, radius, Color32::from_gray(238));
+        }
+        let color = if i == selected {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(90)
+        };
+        painter.text(
+            capsule_text_center(seg, m),
+            Align2::CENTER_CENTER,
+            SWITCH_LABELS[i],
+            font.clone(),
+            color,
+        );
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    if let Some(i) = clicked {
+        set_advance_mode(app, i);
+    }
+}
+
+/// 换段条件行各控件宽度（依次为：标签 / 指标1 / 比较符1 / 值1 / 连接 / 指标2 / 比较符2 / 值2 / 否则 / 动作）。
+fn condition_row_widths(ui: &Ui, app: &TypingApp, m: &Metrics) -> [f32; 10] {
     let val1_w = (text_width(ui, &format!("{:.2}", app.push.cond_value1), &m.font)
         + 2.0 * m.button_pad.x)
         .max(text_width(ui, "000.00", &m.font) + 2.0 * m.button_pad.x)
@@ -742,13 +885,27 @@ fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
     let metric_w = combo_width(ui, ConditionMetric::ALL.iter().map(|x| x.label()), m).round();
     let join_w = combo_width(ui, ConditionJoin::ALL.iter().map(|x| x.label()), m).round();
     let else_w = combo_width(ui, ElseAction::ALL.iter().map(|x| x.label()), m).round();
-    let switch_w = switch_width(ui, m);
     let ge_w = text_width(ui, ">=", &m.font).round();
     let le_w = text_width(ui, "<=", &m.font).round();
     let else_label_w = text_width(ui, "否则", &m.font).round();
+    let label_w = text_width(ui, "换段条件：", &m.font).round();
+    [
+        label_w, metric_w, ge_w, val1_w, join_w, metric_w, le_w, val2_w, else_label_w, else_w,
+    ]
+}
 
+/// 条件行的自然宽度（用于计算初始窗口宽度，即使条件行暂时隐藏也纳入）。
+fn condition_row_content_width(ui: &Ui, app: &TypingApp, m: &Metrics) -> f32 {
+    let widths = condition_row_widths(ui, app, m);
+    widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * m.gap
+}
+
+/// 第二行：换段条件 / 条件一 / 或且 / 条件二 / 否则 动作（仅条件换段时显示）。
+fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) {
+    let [label_w, metric1_w, ge_w, val1_w, join_w, metric2_w, le_w, val2_w, else_label_w, else_w] =
+        condition_row_widths(ui, app, m);
     let inner_widths = [
-        switch_w, metric_w, ge_w, val1_w, join_w, metric_w, le_w, val2_w, else_label_w, else_w,
+        label_w, metric1_w, ge_w, val1_w, join_w, metric2_w, le_w, val2_w, else_label_w, else_w,
     ];
     let total: f32 = inner_widths.iter().sum();
     let spaces = (inner_widths.len() - 1) as f32;
@@ -757,15 +914,20 @@ fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
     let row_gap = ((ui.available_width() - total) / spaces)
         .clamp(min_gap, m.gap)
         .floor();
+    let content_w = total + spaces * row_gap;
 
     ui.horizontal(|ui| {
+        // 整行靠右对齐：左侧补上剩余宽度。
+        let left_pad = (ui.available_width() - content_w).max(0.0);
+        ui.add_space(left_pad);
         ui.spacing_mut().item_spacing.x = row_gap;
-        draw_switch(ui, app, m);
+
+        fixed_label(ui, "换段条件：", label_w, m.row_h, m);
 
         let cur1 = app.push.cond_metric1.label();
         egui::ComboBox::from_id_salt("push_cond_metric1")
             .selected_text(RichText::new(cur1).font(m.font.clone()))
-            .width(metric_w)
+            .width(metric1_w)
             .show_ui(ui, |ui| {
                 for m in ConditionMetric::ALL {
                     ui.selectable_value(&mut app.push.cond_metric1, m, m.label());
@@ -795,7 +957,7 @@ fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
         let cur2 = app.push.cond_metric2.label();
         egui::ComboBox::from_id_salt("push_cond_metric2")
             .selected_text(RichText::new(cur2).font(m.font.clone()))
-            .width(metric_w)
+            .width(metric2_w)
             .show_ui(ui, |ui| {
                 for m in ConditionMetric::ALL {
                     ui.selectable_value(&mut app.push.cond_metric2, m, m.label());
@@ -824,8 +986,6 @@ fn draw_condition_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
                 }
             });
     });
-
-    total + (inner_widths.len() - 1) as f32 * m.gap
 }
 
 /// 第三行：记录成绩 / 乱序 / 分段练习 / 练习全文（四等分可用宽度）。
@@ -1033,6 +1193,72 @@ pub(crate) fn apply_symbols(text: &mut String, mode: usize) {
     }
 }
 
+pub(crate) fn transform_text(
+    raw: &str,
+    space_mode: usize,
+    symbol_mode: usize,
+    char_mode: usize,
+) -> String {
+    let mut text = crate::model::text::normalize(raw);
+    if space_mode != 0 {
+        apply_spaces(&mut text, space_mode);
+    }
+    if symbol_mode != 0 {
+        apply_symbols(&mut text, symbol_mode);
+    }
+    if char_mode != 0 {
+        apply_chars(&mut text, char_mode);
+    }
+    text
+}
+
+pub(crate) fn apply_chars(text: &mut String, mode: usize) {
+    match mode {
+        1 => *text = text.chars().map(to_fullwidth_alnum).collect(),
+        2 => *text = text.chars().map(to_halfwidth_alnum).collect(),
+        _ => {}
+    }
+}
+
+fn to_fullwidth_alnum(c: char) -> char {
+    match c {
+        '0'..='9' | 'A'..='Z' | 'a'..='z' => {
+            char::from_u32(c as u32 + 0xFEE0).unwrap_or(c)
+        }
+        _ => c,
+    }
+}
+
+fn to_halfwidth_alnum(c: char) -> char {
+    match c {
+        '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        }
+        _ => c,
+    }
+}
+
+pub(crate) fn apply_spaces(text: &mut String, mode: usize) {
+    match mode {
+        1 => {
+            *text = text
+                .chars()
+                .map(|c| if c == ' ' { '\u{3000}' } else { c })
+                .collect();
+        }
+        2 => {
+            *text = text
+                .chars()
+                .map(|c| if c == '\u{3000}' { ' ' } else { c })
+                .collect();
+        }
+        3 => {
+            text.retain(|c| !c.is_whitespace());
+        }
+        _ => {}
+    }
+}
+
 fn is_punctuation(c: char) -> bool {
     matches!(
         c,
@@ -1078,5 +1304,30 @@ mod tests {
         assert_eq!(s, "你好，世界！");
         apply_symbols(&mut s, 3);
         assert_eq!(s, "你好世界");
+    }
+
+    #[test]
+    fn char_conversions() {
+        let mut s = "abc 123，XY".to_owned();
+        apply_chars(&mut s, 1);
+        assert_eq!(s, "ａｂｃ １２３，ＸＹ");
+        apply_chars(&mut s, 2);
+        assert_eq!(s, "abc 123，XY");
+    }
+
+    #[test]
+    fn space_conversions() {
+        let mut s = "a b\u{3000}c\nd".to_owned();
+        apply_spaces(&mut s, 1);
+        assert_eq!(s, "a\u{3000}b\u{3000}c\nd");
+        apply_spaces(&mut s, 2);
+        assert_eq!(s, "a b c\nd");
+        apply_spaces(&mut s, 3);
+        assert_eq!(s, "abcd");
+    }
+
+    #[test]
+    fn transform_text_combines_options() {
+        assert_eq!(transform_text("A1 你好，世界！", 3, 1, 1), "Ａ１你好,世界!");
     }
 }

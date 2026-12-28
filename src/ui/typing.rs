@@ -569,8 +569,13 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
         if !app.record_collapsed {
             ui.horizontal_top(|ui| {
                 ui.add_space(pad);
-                // 本段开始输入后才显示实时记录行：打完一段后先保留上次结果，开始下一段再建新行。
-                let live = if view.started { Some(&view.metrics) } else { None };
+                // 本段开始输入且已有上屏内容后才显示实时记录行：
+                // 双击结束后输入区已清空，不应再留一行全 0 的“实时指标”。
+                let live = if view.started && !view.input.is_empty() {
+                    Some(&view.metrics)
+                } else {
+                    None
+                };
                 if draw_metrics_table(ui, &app.records, app.cfg.record_rows, live, app.cfg.mode) {
                     app.open_session_history();
                 }
@@ -1596,7 +1601,11 @@ fn draw_wrong_cells(
         let Some(example) = view.target.get(i) else {
             continue;
         };
-        let here = galley.pos_from_cursor(egui::text::CCursor::new(i));
+        // 位于折行行首的字符，其索引同时是上一行行尾的游标位置；
+        // 必须 prefer_next_row 才会落到本行行首（段落换行符不受影响，仍留在本行行尾）。
+        let mut start_cursor = egui::text::CCursor::new(i);
+        start_cursor.prefer_next_row = true;
+        let here = galley.pos_from_cursor(start_cursor);
         let next = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
         let x0 = content_min.x + here.min.x;
         let mut x1 = content_min.x + next.min.x;
@@ -1670,7 +1679,8 @@ fn metric_cells(m: &SessionMetrics, mode: Mode) -> Vec<String> {
         format!("{}", m.corrections),
         format!("{}", m.backspaces),
         format!("{:.1}%", m.accuracy),
-        format!("{:.0}%", m.key_accuracy),
+        m.key_accuracy
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%")),
     ]
 }
 
@@ -1953,7 +1963,7 @@ fn draw_status_bar(ui: &mut Ui, view: &View, app: &mut TypingApp) -> bool {
         } else {
             egui::Color32::from_gray(75)
         };
-        let galley = ui.fonts_mut(|f| f.layout_no_wrap(text, font, text_color));
+        let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, text_color));
         let size = egui::vec2(galley.size().x + 12.0, STATUS_PILL_H);
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         // 悬停内容与记录行一致：分左右两栏（左栏前半、右栏后半）。
@@ -1980,15 +1990,8 @@ fn draw_status_bar(ui: &mut Ui, view: &View, app: &mut TypingApp) -> bool {
         };
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same((size.y * 0.5) as u8), fill);
-        // 按字形墨迹包围盒垂直居中：行框（含上下留白）比数字本身高，只居中行框会显得偏下。
-        let ink_center_y = galley
-            .rows
-            .first()
-            .map(|row| row.pos.y + row.visuals.mesh_bounds.center().y);
-        let text_pos = match ink_center_y {
-            Some(cy) => egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - cy),
-            None => rect.center() - galley.size() * 0.5,
-        };
+        // 行框（含上下留白）比数字本身高，按字形墨迹包围盒垂直居中并做视觉修正。
+        let text_pos = capsule_galley_pos(rect, &galley, &text);
         ui.painter().galley(text_pos, galley, text_color);
         // 右击速度胶囊：弹出“成绩查询”菜单（与 F6 一致，查看全部历史记录）。
         egui::Popup::context_menu(&resp).show(|ui| {
@@ -2023,6 +2026,26 @@ fn draw_status_bar(ui: &mut Ui, view: &View, app: &mut TypingApp) -> bool {
     toggled
 }
 
+/// 状态栏胶囊内文字的绘制位置：按字形墨迹包围盒垂直居中；
+/// 含中文时再上移约 3.5% 行高补偿中文字形在行高框内偏下的视觉偏移
+/// （纯数字/ASCII 字形本身已居中，不能再上移）。
+fn capsule_galley_pos(rect: egui::Rect, galley: &egui::Galley, text: &str) -> egui::Pos2 {
+    let ink_center_y = galley
+        .rows
+        .first()
+        .map(|row| row.pos.y + row.visuals.mesh_bounds.center().y);
+    let cjk_shift = if text.chars().any(|c| !c.is_ascii()) {
+        galley.size().y * 0.035
+    } else {
+        0.0
+    };
+    let y = match ink_center_y {
+        Some(cy) => rect.center().y - cy - cjk_shift,
+        None => rect.center().y - galley.size().y * 0.5,
+    };
+    egui::pos2(rect.center().x - galley.size().x * 0.5, y)
+}
+
 /// 状态栏“继续上次进度”胶囊：启动时若存在上次进度则显示在标题位置，点击恢复。
 fn draw_resume_capsule(ui: &mut Ui, app: &mut TypingApp) {
     let tip = match app.resume.as_ref() {
@@ -2053,14 +2076,7 @@ fn draw_resume_capsule(ui: &mut Ui, app: &mut TypingApp) {
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same((size.y * 0.5) as u8), fill);
     // 与其它胶囊一致：按字形墨迹包围盒垂直居中。
-    let ink_center_y = galley
-        .rows
-        .first()
-        .map(|row| row.pos.y + row.visuals.mesh_bounds.center().y);
-    let text_pos = match ink_center_y {
-        Some(cy) => egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - cy),
-        None => rect.center() - galley.size() * 0.5,
-    };
+    let text_pos = capsule_galley_pos(rect, &galley, text);
     ui.painter().galley(text_pos, galley, text_color);
     if resp.clicked() {
         let ctx = ui.ctx().clone();
@@ -2077,7 +2093,7 @@ fn draw_segment_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View) {
     // 配色、字号与其它胶囊保持一致。
     let text_color = egui::Color32::from_gray(75);
     let font = egui::FontId::proportional(11.0);
-    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text, font, text_color));
+    let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font, text_color));
     let size = egui::vec2(galley.size().x + 12.0, STATUS_PILL_H);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let resp = resp
@@ -2090,14 +2106,7 @@ fn draw_segment_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View) {
         egui::Color32::from_rgb(0xD8, 0xD9, 0xDE)
     };
     ui.painter().rect_filled(rect, radius, fill);
-    let ink_center_y = galley
-        .rows
-        .first()
-        .map(|row| row.pos.y + row.visuals.mesh_bounds.center().y);
-    let text_pos = match ink_center_y {
-        Some(cy) => egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - cy),
-        None => rect.center() - galley.size() * 0.5,
-    };
+    let text_pos = capsule_galley_pos(rect, &galley, &text);
     ui.painter().galley(text_pos, galley, text_color);
 
     // 状态栏在窗口底部，面板向上展开。
@@ -2165,14 +2174,7 @@ fn status_capsule(
     };
     ui.painter().rect_filled(rect, radius, fill);
     // 与速度胶囊一致：按字形墨迹包围盒垂直居中。
-    let ink_center_y = galley
-        .rows
-        .first()
-        .map(|row| row.pos.y + row.visuals.mesh_bounds.center().y);
-    let text_pos = match ink_center_y {
-        Some(cy) => egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - cy),
-        None => rect.center() - galley.size() * 0.5,
-    };
+    let text_pos = capsule_galley_pos(rect, &galley, text);
     ui.painter().galley(text_pos, galley, text_color);
     (rect, resp)
 }
@@ -2188,12 +2190,15 @@ fn draw_count_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, r
     };
     let (rect, resp) = status_capsule(ui, top, right, &text, "status_count_capsule", "调整每行字数");
     let mut changed = false;
+    let mut shown = false;
+    let mut edit_ended = false;
     // 状态栏在窗口底部，面板向上展开；右边缘与胶囊对齐。
     egui::Popup::menu(&resp)
         .align(egui::RectAlign::TOP_END)
         // 点击面板内的 −/+ 不关闭，只在主窗口上点击时关闭。
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            shown = true;
             ui.set_min_width(152.0);
             apply_menu_scrollbar_colors(ui);
             // 窗口矮时限高滚动，避免面板被窗口边缘裁掉。
@@ -2204,10 +2209,17 @@ fn draw_count_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, r
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            changed |= layout_stepper(ui, "字数", &mut app.cfg.chars_per_line, 5, 120);
+                            let (c, e) =
+                                layout_stepper(ui, "字数", &mut app.cfg.chars_per_line, 5, 120);
+                            changed |= c;
+                            edit_ended |= e;
                         });
                 });
         });
+    // 数值编辑结束（或面板被点外面关掉）后把焦点还给输入栏，避免打不了字。
+    if edit_ended || (!shown && clear_stepper_buf(ui, "字数")) {
+        app.focus_request = true;
+    }
     (rect.left(), changed)
 }
 
@@ -2234,10 +2246,13 @@ fn draw_rows_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, ri
         "调整示例/输入/记录行数",
     );
     let mut changed = false;
+    let mut shown = false;
+    let mut edit_ended = false;
     egui::Popup::menu(&resp)
         .align(egui::RectAlign::TOP_END)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            shown = true;
             ui.set_min_width(152.0);
             apply_menu_scrollbar_colors(ui);
             // 窗口矮时限高滚动，避免面板被窗口边缘裁掉。
@@ -2248,23 +2263,47 @@ fn draw_rows_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, ri
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            changed |= layout_stepper(ui, "示例行数", &mut app.cfg.compare_rows, 1, 12);
+                            let (c, e) =
+                                layout_stepper(ui, "示例行数", &mut app.cfg.compare_rows, 1, 12);
+                            changed |= c;
+                            edit_ended |= e;
                             // 覆盖模式直接打在示例框上，没有独立的输入框。
                             let overlay =
                                 app.cfg.input_mode == InputMode::Overlay && view.mode != Mode::Free;
                             if !overlay {
-                                changed |= layout_stepper(ui, "输入行数", &mut app.cfg.input_rows, 1, 12);
+                                let (c, e) =
+                                    layout_stepper(ui, "输入行数", &mut app.cfg.input_rows, 1, 12);
+                                changed |= c;
+                                edit_ended |= e;
                             }
-                            changed |= layout_stepper(ui, "记录行数", &mut app.cfg.record_rows, 1, 10);
+                            let (c, e) =
+                                layout_stepper(ui, "记录行数", &mut app.cfg.record_rows, 1, 10);
+                            changed |= c;
+                            edit_ended |= e;
                         });
                 });
         });
+    // 数值编辑结束（或面板被点外面关掉）后把焦点还给输入栏，避免打不了字。
+    let closed_with_edit = !shown
+        && ["示例行数", "输入行数", "记录行数"]
+            .iter()
+            .fold(false, |had, label| clear_stepper_buf(ui, label) || had);
+    if edit_ended || closed_with_edit {
+        app.focus_request = true;
+    }
     (rect.left(), changed)
 }
 
 /// 调整面板中的一行：名称 + 一个胶囊（内含 −、数值、+）。
 /// 胶囊内三个控件间距为常规间距的一半；数值上下限与设置窗口一致。
-fn layout_stepper(ui: &mut Ui, label: &str, value: &mut usize, min: usize, max: usize) -> bool {
+/// 返回（是否有调整，数值编辑是否刚结束）。
+fn layout_stepper(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut usize,
+    min: usize,
+    max: usize,
+) -> (bool, bool) {
     let mut changed = false;
     ui.label(RichText::new(label).size(12.0));
     // 胶囊：2 + 20 + 44 + 20 + 2 = 88，−/+ 分列两端，数值居中。
@@ -2285,20 +2324,93 @@ fn layout_stepper(ui: &mut Ui, label: &str, value: &mut usize, min: usize, max: 
         *value = value.saturating_sub(1).max(min);
         changed = true;
     }
-    let (vrect, _) = inner.allocate_exact_size(egui::vec2(44.0, 18.0), egui::Sense::hover());
-    inner.painter().text(
+    let (value_changed, edit_ended) = stepper_value(&mut inner, label, value, min, max);
+    changed |= value_changed;
+    if stepper_symbol(&mut inner, "+") {
+        *value = (*value + 1).min(max);
+        changed = true;
+    }
+    ui.end_row();
+    (changed, edit_ended)
+}
+
+/// 胶囊中间的数值：常态是居中文字，点击后变成单行输入框，直接键入数值；
+/// 回车或点击别处提交（超出上下限时按上下限取值）。
+fn stepper_value(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut usize,
+    min: usize,
+    max: usize,
+) -> (bool, bool) {
+    let buf_id = egui::Id::unique(("stepper_buf", label));
+    let edit_id = egui::Id::unique(("stepper_edit", label));
+    let fresh_id = egui::Id::unique(("stepper_fresh", label));
+    let mut buf: Option<String> = ui.data(|d| d.get_temp(buf_id));
+    if let Some(text) = buf.as_mut() {
+        let resp = ui.add_sized(
+            egui::vec2(44.0, 18.0),
+            egui::TextEdit::singleline(text)
+                .id(edit_id)
+                .char_limit(3)
+                .align(egui::Align2::CENTER_CENTER)
+                .font(egui::FontId::proportional(12.0))
+                .text_color(egui::Color32::from_gray(60))
+                .margin(egui::Margin::ZERO)
+                .frame(egui::Frame::NONE)
+                .desired_width(44.0),
+        );
+        // 输入框首次出现时全选原值，直接键入就能替换（此时焦点已在上一帧预定）。
+        if ui.data(|d| d.get_temp::<bool>(fresh_id)).unwrap_or(false) {
+            let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+            state.store(ui.ctx(), resp.id);
+            ui.data_mut(|d| d.remove_temp::<bool>(fresh_id));
+        }
+        if resp.changed() {
+            ui.data_mut(|d| d.insert_temp(buf_id, text.clone()));
+        }
+        if !resp.lost_focus() {
+            return (false, false);
+        }
+        let mut changed = false;
+        if let Ok(parsed) = text.trim().parse::<usize>() {
+            let clamped = parsed.clamp(min, max);
+            if clamped != *value {
+                *value = clamped;
+                changed = true;
+            }
+        }
+        ui.data_mut(|d| d.remove_temp::<String>(buf_id));
+        return (changed, true);
+    }
+    let (vrect, resp) = ui.allocate_exact_size(egui::vec2(44.0, 18.0), egui::Sense::click());
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::Text)
+        .on_hover_text("点击直接输入");
+    ui.painter().text(
         vrect.center(),
         egui::Align2::CENTER_CENTER,
         value.to_string(),
         egui::FontId::proportional(12.0),
         egui::Color32::from_gray(60),
     );
-    if stepper_symbol(&mut inner, "+") {
-        *value = (*value + 1).min(max);
-        changed = true;
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(buf_id, value.to_string()));
+        ui.data_mut(|d| d.insert_temp(fresh_id, true));
+        // 输入框要到下一帧才创建，先把焦点预定给它。
+        ui.memory_mut(|m| m.request_focus(edit_id));
     }
-    ui.end_row();
-    changed
+    (false, false)
+}
+
+/// 面板关闭时清掉残留的编辑缓冲：返回是否确实清理过（需要把焦点还给输入栏）。
+fn clear_stepper_buf(ui: &Ui, label: &str) -> bool {
+    let buf_id = egui::Id::unique(("stepper_buf", label));
+    ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(("stepper_fresh", label))));
+    ui.data_mut(|d| d.remove_temp::<String>(buf_id)).is_some()
 }
 
 /// 胶囊内的 − / + 按钮：20×18 的纯文字点击区。
@@ -2458,7 +2570,7 @@ fn handle_navigation_shortcuts(app: &mut TypingApp, ctx: &Context) {
 mod tests {
     use eframe::egui;
 
-    use super::{clamp_input, is_code_dump, is_code_leak, is_typing_key, removed_chars};
+    use super::{clamp_input, is_code_dump, is_code_leak, is_typing_key, metric_cells, removed_chars};
 
     #[test]
     fn typing_keys_exclude_navigation_and_function_keys() {
@@ -2521,6 +2633,17 @@ mod tests {
     }
 
     #[test]
+    fn metric_cells_show_dash_when_key_accuracy_missing() {
+        let mut m = crate::model::SessionMetrics::default();
+        m.key_accuracy = None;
+        let cells = metric_cells(&m, crate::model::session::Mode::Follow);
+        assert_eq!(cells.last().map(String::as_str), Some("—"));
+        m.key_accuracy = Some(93.4);
+        let cells = metric_cells(&m, crate::model::session::Mode::Follow);
+        assert_eq!(cells.last().map(String::as_str), Some("93%"));
+    }
+
+    #[test]
     fn code_dump_only_multi_letter_commits() {
         // 组合被打断后的短时间窗内，只有整串编码（≥2 个字母）按泄漏丢弃；
         // 单个字母 / 普通文本事件照常输入，避免中文输入法下的英文被误吞。
@@ -2552,6 +2675,51 @@ mod tests {
             "中文".to_owned()
         ))));
         assert!(!is_code_leak(&egui::Event::Text(String::new())));
+    }
+
+    #[test]
+    fn wrapped_row_first_char_positions_on_its_own_row() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        let font = egui::FontId::proportional(20.0);
+        let measure = |text: &str, wrap_w: f32| {
+            let states = vec![crate::model::session::CharState::Correct; text.chars().count()];
+            let job = super::build_overlay_job(
+                text,
+                &states,
+                crate::model::session::Mode::Follow,
+                &font,
+                egui::Color32::WHITE,
+                egui::Color32::GRAY,
+                text.chars().count(),
+                wrap_w,
+                24.0,
+            );
+            ctx.fonts_mut(|f| f.layout_job(job))
+        };
+        let probe = measure("mmmm", 1000.0);
+        let adv = probe.size().x / 4.0;
+        // 每行恰好放下 4 个字符，第二个"段"（第二行）从索引 4 开始。
+        let wrap_w = adv * 4.0 + 0.5;
+        let galley = measure("mmmmmmmm", wrap_w);
+        assert_eq!(galley.rows.len(), 2);
+        assert_eq!(galley.rows[0].text(), "mmmm");
+        assert_eq!(galley.rows[1].text(), "mmmm");
+
+        let row1_top = galley.rows[1].pos.y;
+        let mut start_cursor = egui::text::CCursor::new(4);
+        start_cursor.prefer_next_row = true;
+        let here = galley.pos_from_cursor(start_cursor);
+        assert_eq!(here.min.y, row1_top);
+        assert_eq!(here.min.x, 0.0);
+
+        // 行尾字符的右边界仍应留在本行，不能跳到下一行。
+        let last = galley.pos_from_cursor(egui::text::CCursor::new(3));
+        let last_next = galley.pos_from_cursor(egui::text::CCursor::new(4));
+        assert_eq!(last.min.y, galley.rows[0].pos.y);
+        assert_eq!(last_next.min.y, galley.rows[0].pos.y);
+        assert!(last_next.min.x > last.min.x);
     }
 
     #[test]

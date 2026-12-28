@@ -1,4 +1,5 @@
 //! 成绩历史：每段打完后追加一行 JSON 到 exe 同目录的 history.jsonl。
+//! 新记录写成 JSON 数组（省掉约三分之二的键名字节），旧版本的 JSON 对象行仍可读取。
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -15,10 +16,14 @@ fn history_path() -> PathBuf {
 }
 
 /// 一条历史成绩记录，对应 `history.jsonl` 中的一行。
-#[derive(Debug, Clone, Deserialize)]
+/// 全部字段带默认值：旧版本记录缺少后加字段时仍能解析，不会被整行丢弃。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct HistoryRecord {
     pub time: String,
     pub scheme: String,
+    /// 打字模式（跟打 / 盲打 / 自由）；旧记录没有该字段时为空。
+    pub mode: String,
     pub file: String,
     pub segment: usize,
     pub speed: f64,
@@ -32,9 +37,11 @@ pub struct HistoryRecord {
     pub corrections: usize,
     pub backspaces: usize,
     pub repeat_selects: usize,
+    pub enters: usize,
     pub key_count: usize,
     pub accuracy: f64,
-    pub key_accuracy: f64,
+    /// 键准（%）；无物理按键时写 `null`，读为 None。
+    pub key_accuracy: Option<f64>,
 }
 
 /// 读取 exe 同目录的 `history.jsonl` 中的全部成绩。
@@ -44,10 +51,59 @@ pub fn load_records() -> Vec<HistoryRecord> {
         Ok(text) => text,
         Err(_) => return Vec::new(),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+    text.lines().filter_map(parse_line).collect()
+}
+
+/// 解析一行历史记录：新格式为 JSON 数组，旧版本为 JSON 对象（带键名）。
+/// 数组行按下标取值，缺失的位置用默认值，效果等同对象格式的 `serde(default)`。
+pub fn parse_line(line: &str) -> Option<HistoryRecord> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if line.starts_with('{') {
+        return serde_json::from_str(line).ok();
+    }
+    let values: Vec<serde_json::Value> = serde_json::from_str(line).ok()?;
+    Some(record_from_values(&values))
+}
+
+/// 数组行的字段顺序（与 [`format_line`] 的输出一致）：
+/// time, scheme, mode, file, segment, speed, keystroke_rate, code_length,
+/// theory_code_length, correct_count, char_count, wrong_count, seconds,
+/// corrections, backspaces, repeat_selects, enters, key_count, accuracy, key_accuracy。
+fn record_from_values(values: &[serde_json::Value]) -> HistoryRecord {
+    let text = |i: usize| {
+        values
+            .get(i)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let int = |i: usize| values.get(i).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let float = |i: usize| values.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    HistoryRecord {
+        time: text(0),
+        scheme: text(1),
+        mode: text(2),
+        file: text(3),
+        segment: int(4),
+        speed: float(5),
+        keystroke_rate: float(6),
+        code_length: float(7),
+        theory_code_length: float(8),
+        correct_count: int(9),
+        char_count: int(10),
+        wrong_count: int(11),
+        seconds: float(12),
+        corrections: int(13),
+        backspaces: int(14),
+        repeat_selects: int(15),
+        enters: int(16),
+        key_count: int(17),
+        accuracy: float(18),
+        key_accuracy: values.get(19).and_then(|v| v.as_f64()),
+    }
 }
 
 /// 成绩方案名：与发文界面下拉保持一致（五笔86 / 五笔98 / 五笔06）。
@@ -98,7 +154,11 @@ fn num(v: f64) -> String {
     }
 }
 
-/// 组装一行历史记录（不含结尾换行）。
+fn opt_num(v: Option<f64>) -> String {
+    v.map(num).unwrap_or_else(|| "null".to_owned())
+}
+
+/// 组装一行历史记录（不含结尾换行）。写成 JSON 数组，省掉键名。
 pub fn format_line(
     time: &str,
     scheme: WubiScheme,
@@ -108,14 +168,15 @@ pub fn format_line(
 ) -> String {
     format!(
         concat!(
-            "{{\"time\":\"{}\",\"scheme\":\"{}\",\"file\":\"{}\",\"segment\":{},",
-            "\"speed\":{},\"keystroke_rate\":{},\"code_length\":{},\"theory_code_length\":{},",
-            "\"correct_count\":{},\"char_count\":{},\"wrong_count\":{},\"seconds\":{},",
-            "\"corrections\":{},\"backspaces\":{},\"repeat_selects\":{},\"key_count\":{},",
-            "\"accuracy\":{},\"key_accuracy\":{}}}"
+            "[\"{}\",\"{}\",\"{}\",\"{}\",{},", // time / scheme / mode / file / segment
+            "{},{},{},{},",
+            "{},{},{},{},",
+            "{},{},{},{},",
+            "{},{},{}]"
         ),
         json_escape(time),
         json_escape(scheme_label(scheme)),
+        json_escape(m.mode.label()),
         json_escape(file),
         segment,
         num(m.speed),
@@ -129,9 +190,10 @@ pub fn format_line(
         m.corrections,
         m.backspaces,
         m.repeat_selects,
+        m.enters,
         m.key_count,
         num(m.accuracy),
-        num(m.key_accuracy),
+        opt_num(m.key_accuracy),
     )
 }
 
@@ -146,6 +208,7 @@ pub fn to_record(
     HistoryRecord {
         time: time.to_owned(),
         scheme: scheme_label(scheme).to_owned(),
+        mode: m.mode.label().to_owned(),
         file: file.to_owned(),
         segment,
         speed: m.speed,
@@ -159,20 +222,22 @@ pub fn to_record(
         corrections: m.corrections,
         backspaces: m.backspaces,
         repeat_selects: m.repeat_selects,
+        enters: m.enters,
         key_count: m.key_count,
         accuracy: m.accuracy,
         key_accuracy: m.key_accuracy,
     }
 }
 
-/// 追加一条成绩到 history.jsonl。
+/// 按给定时间追加一条成绩到 history.jsonl（时间由调用方生成，保证与界面记录同一时刻）。
 pub fn append_record(
+    time: &str,
     scheme: WubiScheme,
     file: &str,
     segment: usize,
     metrics: &SessionMetrics,
 ) -> std::io::Result<()> {
-    let line = format_line(&now_string(), scheme, file, segment, metrics);
+    let line = format_line(time, scheme, file, segment, metrics);
     append_line(&history_path(), &line)
 }
 
@@ -193,7 +258,7 @@ fn retain_not_before(text: &str, before: &str) -> (String, usize) {
     let mut kept = String::with_capacity(text.len());
     let mut removed = 0usize;
     for line in text.lines() {
-        let outdated = serde_json::from_str::<HistoryRecord>(line)
+        let outdated = parse_line(line)
             .map(|r| !before.is_empty() && record_date(&r.time) < before)
             .unwrap_or(false);
         if outdated {
@@ -229,18 +294,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_line_starts_with_time_and_has_fields() {
+    fn format_line_writes_json_array() {
         let mut m = SessionMetrics::default();
         m.speed = 123.456;
         m.correct_count = 20;
         m.char_count = 20;
         let line = format_line("2026-12-19 15:20:30", WubiScheme::Wubi86, "二级简码.txt", 3, &m);
-        assert!(line.starts_with("{\"time\":\"2026-12-19 15:20:30\","), "{line}");
-        assert!(line.contains("\"scheme\":\"五笔86\""), "{line}");
-        assert!(line.contains("\"file\":\"二级简码.txt\""), "{line}");
-        assert!(line.contains("\"segment\":3"), "{line}");
-        assert!(line.contains("\"speed\":123.46"), "{line}");
-        assert!(line.ends_with('}'));
+        assert!(
+            line.starts_with("[\"2026-12-19 15:20:30\",\"五笔86\",\"跟打\",\"二级简码.txt\",3,"),
+            "{line}"
+        );
+        // 数组行不带键名，这是体积缩减的来源。
+        assert!(!line.contains("\"speed\":"), "{line}");
+        assert!(line.contains(",123.46,"), "{line}");
+        assert!(line.ends_with(']'));
+    }
+
+    #[test]
+    fn format_line_writes_all_mode_labels() {
+        // 跟打 / 盲打 / 自由三种模式都要写进 history.jsonl。
+        for (mode, label) in [
+            (crate::model::session::Mode::Follow, "跟打"),
+            (crate::model::session::Mode::Blind, "盲打"),
+            (crate::model::session::Mode::Free, "自由"),
+        ] {
+            let mut m = SessionMetrics::default();
+            m.mode = mode;
+            let line = format_line("2026-12-19 10:00:00", WubiScheme::Wubi86, "a.txt", 1, &m);
+            let r = parse_line(&line).unwrap();
+            assert_eq!(r.mode, label, "{line}");
+        }
+    }
+
+    #[test]
+    fn parse_line_reads_legacy_object_line() {
+        // 旧版本的 JSON 对象行（带键名）仍要能读，且缺字段时回落默认值。
+        let r = parse_line(
+            "{\"time\":\"2026-12-19 10:00:00\",\"scheme\":\"五笔86\",\"speed\":1.5}",
+        )
+        .unwrap();
+        assert_eq!(r.time, "2026-12-19 10:00:00");
+        assert_eq!(r.speed, 1.5);
+        assert_eq!(r.mode, "");
+        assert_eq!(r.enters, 0);
+        assert_eq!(r.char_count, 0);
+    }
+
+    #[test]
+    fn parse_line_tolerates_short_array_line() {
+        // 数组行缺尾部字段时按默认值补齐，损坏行返回 None。
+        let r = parse_line("[\"2026-12-19 10:00:00\",\"五笔86\",\"跟打\",\"a.txt\",1,60.5]").unwrap();
+        assert_eq!(r.time, "2026-12-19 10:00:00");
+        assert_eq!(r.segment, 1);
+        assert_eq!(r.speed, 60.5);
+        assert_eq!(r.correct_count, 0);
+        assert_eq!(r.key_accuracy, None);
+
+        assert!(parse_line("{broken").is_none());
+        assert!(parse_line("   ").is_none());
     }
 
     #[test]
@@ -256,13 +367,30 @@ mod tests {
             1,
             &m,
         );
-        let r: HistoryRecord = serde_json::from_str(&line).unwrap();
+        let r = parse_line(&line).unwrap();
         assert_eq!(r.time, "2026-12-19 15:35:28");
         assert_eq!(r.scheme, "五笔86");
+        assert_eq!(r.mode, "跟打");
         assert_eq!(r.file, "常用单字前五百.txt");
         assert_eq!(r.segment, 1);
         assert_eq!(r.speed, 96.29);
         assert_eq!(r.correct_count, 10);
+        assert_eq!(r.key_accuracy, None);
+    }
+
+    #[test]
+    fn format_line_writes_key_accuracy_or_null() {
+        let mut m = SessionMetrics::default();
+        m.key_accuracy = Some(93.75);
+        let line = format_line("2026-12-19 15:35:28", WubiScheme::Wubi86, "a.txt", 1, &m);
+        assert!(line.ends_with(",93.75]"), "{line}");
+        assert_eq!(parse_line(&line).unwrap().key_accuracy, Some(93.75));
+
+        // 零按键（如粘贴上屏）写 null，读回 None，而不是混淆成 0%。
+        m.key_accuracy = None;
+        let line = format_line("2026-12-19 15:35:28", WubiScheme::Wubi86, "a.txt", 1, &m);
+        assert!(line.ends_with(",null]"), "{line}");
+        assert_eq!(parse_line(&line).unwrap().key_accuracy, None);
     }
 
     #[test]
