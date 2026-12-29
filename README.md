@@ -27,8 +27,7 @@
   - **覆盖**：只在示例框上输入，已输入正确字变蓝、错字上下两栏显示（上栏示例字、下栏实际输入），
     支持左右方向键在高亮位置间移动，输入长度不超过示例段长度。
 - 标题栏实时提示当前字的**五笔编码 + 字根拆分图**（字根用 `文楷字根.ttf` 渲染），
-  拼音提示需自备拼音反查表（未随仓库提供）；可在「提示设置」中开关与调整颜色，
-  也可添加自定义码表卡片。
+  可在「提示设置」中开关与调整颜色，也可添加自定义码表卡片。
 - 计时从输入栏按下第一个键开始（IME 编码阶段也算），功能键与组合键不触发计时。
 - 10 秒无任何输入自动暂停；F10 或状态栏图标可开始/暂停。
 - 整段打完且有错字时自动暂停，标题栏提示「错字:X」，并给出 `F3` 重打 / `F4` 换下段 / `F5` 乱序提示，
@@ -115,25 +114,23 @@
 | `字根编码/98wb_spelling.txt` | 五笔 98 拆字码表 |
 | `字根编码/06wb_spelling.txt` | 五笔 06 拆字码表 |
 | `字根编码/文楷字根.ttf` | 字根字体（PUA 字根图渲染） |
-| `字根编码/pinyin_map.txt` | 可选拼音反查表（未随仓库提供，缺失时只显示编码 / 字根） |
 | `文章/*.txt` | 练习文本，可自行添加 |
 
-仓库根目录的 `字根编码/` 与 `文章/` 是唯一资源源，发布时整体同步到 `Releases/`。
+仓库本身不再附带 `字根编码/` 与 `文章/`，资源统一放在绿色发布目录 `Releases/` 下，随 exe 一起分发。
 
 码表格式与 WindInput_Dict 一致：
 
 ```
 五笔拆字: 字符<TAB>字根序列(PUA)<TAB>编码<TAB>U+码点
-拼音反查: U+XXXX: py1,py2  # 汉字
 ```
 
-程序优先按 exe 同目录查找资源；开发期 `cargo run` 时回退到 crate 根目录
-（`字根编码/`、`文章/`）与 `Releases/`。
+程序优先按 exe 同目录查找资源；开发期 `cargo run` 时 exe 位于 `target/` 下，
+回退到 crate 根目录下的 `Releases/`（`字根编码/`、`文章/`）。
 
 资源全部按需加载，不会把整个资源目录读进内存：
 
 - **字体**用 `memmap2` 只读映射（`FontData::from_blob`），只有实际解析/栅格化到的字形页计入内存；
-  启动只注册基础字体（雅黑）、编码提示等宽字体、当前选中的示例区/输入区字体与提示卡片配置的字根字体，
+  启动只注册基础字体（雅黑）、编码提示等宽字体、当前选中的示例区/输入区字体与已勾选显示卡片配置的字根字体，
   切换字体时才读对应字库；扩展区兜底字体只在文本里出现 U+FFFF 以上字符时才挂载。
 - **三套五笔码表**只解析当前方案的那一套（约 1MB 文本），切换方案时后台重新加载；
   解析结果压成紧凑结构（编码/字根拼进共享字符串缓冲，每个字的条目为定长 `Box<[Entry]>`）。
@@ -172,7 +169,7 @@ cargo build --release --manifest-path typing-trainer\Cargo.toml
 构建脚本 `build.rs` 会在有 MinGW `windres` 时把 `assets/app.ico` 嵌入 exe 图标，
 没有则跳过，不影响编译。
 
-单元测试（67 项）：
+单元测试（72 项）：
 
 ```powershell
 cargo test --manifest-path typing-trainer\Cargo.toml
@@ -201,9 +198,7 @@ Releases/
 typing-trainer/
 ├── src/              # 源码（app / model / dict / input / store / ui）
 ├── assets/           # 图标：app.ico、icon_256.rgba
-├── 字根编码/          # 三套五笔码表 + 文楷字根.ttf
-├── 文章/              # 练习文本 *.txt
-├── Releases/         # 绿色发布目录（.gitignore 忽略）
+├── Releases/         # 绿色发布目录（.gitignore 忽略，含 exe、配置、字根编码/、文章/）
 ├── build.rs          # 嵌入 exe 图标
 ├── Cargo.toml        # edition 2024
 ├── README.md
@@ -219,7 +214,7 @@ typing-trainer/
 | `src/model/session.rs` | 打字会话：逐字比对、上屏缓冲、计时与暂停 |
 | `src/model/metrics.rs` | 指标快照计算、换段条件指标与动作 |
 | `src/model/text.rs` | 文本分段、乱序、符号处理、剪切板读取 |
-| `src/dict/loader.rs` | 码表/拼音解析、资源目录解析、理论码长 |
+| `src/dict/loader.rs` | 码表解析、资源目录解析、理论码长 |
 | `src/dict/fonts.rs` | 字体注册与字体族选择 |
 | `src/input/keyboard_hook.rs` | Raw Input 事件采集、热键识别、按键统计 |
 | `src/store/config.rs` | `config.toml` 读写（所有字段带默认值） |
