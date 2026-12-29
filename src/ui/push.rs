@@ -17,10 +17,14 @@ fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("typing_trainer_push")
 }
 
-/// 符号替换下拉选项。
-pub const SYMBOL_MODES: [&str; 4] = ["不处理", "转英文", "转中文", "去除"];
-/// 字符（字母数字）全半角下拉选项。
-pub const CHAR_MODES: [&str; 3] = ["不处理", "转全角", "转半角"];
+/// 符号（标点）处理下拉选项。
+pub const SYMBOL_MODES: [&str; 4] = ["不处理", "转全角", "转半角", "去除"];
+/// 换行处理下拉选项。
+pub const NEWLINE_MODES: [&str; 3] = ["不处理", "去重复", "去除"];
+/// 英文（字母）全半角下拉选项。
+pub const LETTER_MODES: [&str; 3] = ["不处理", "转全角", "转半角"];
+/// 数字全半角下拉选项。
+pub const DIGIT_MODES: [&str; 3] = ["不处理", "转全角", "转半角"];
 /// 空格处理下拉选项。
 pub const SPACE_MODES: [&str; 4] = ["不处理", "转全角", "转半角", "去除"];
 
@@ -32,6 +36,69 @@ const SELECT_BG: Color32 = Color32::from_rgb(0xCC, 0xE4, 0xFF);
 
 /// 发文窗口高度固定；宽度按各行内容自动计算。
 const PUSH_HEIGHT: f32 = 540.0;
+
+/// 原文编辑器搜索高亮缓存：按文本指纹（长度 + FNV 哈希）与查询词复用，
+/// 不保存整份原文副本；查询词为空时完全不扫描。
+#[derive(Debug)]
+pub struct RawMatchCache {
+    valid: bool,
+    hash: u64,
+    len: usize,
+    query: String,
+    matches: Vec<(usize, usize)>,
+}
+
+impl Default for RawMatchCache {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            hash: 0,
+            len: 0,
+            query: String::new(),
+            matches: Vec::new(),
+        }
+    }
+}
+
+/// 预览区搜索高亮缓存：按预览修订号与查询词复用匹配区间。
+#[derive(Debug)]
+pub struct PreviewMatchCache {
+    rev: u64,
+    query: String,
+    matches: std::rc::Rc<Vec<(usize, usize)>>,
+}
+
+impl Default for PreviewMatchCache {
+    fn default() -> Self {
+        Self {
+            rev: 0,
+            query: String::new(),
+            matches: std::rc::Rc::new(Vec::new()),
+        }
+    }
+}
+
+/// 预览区一行（字节区间，不包含行尾 \n）。
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewRow {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PreviewRowKey {
+    preview_rev: u64,
+    wrap_bits: u32,
+    font_id: FontId,
+    ppp_bits: u32,
+}
+
+/// 预览区虚拟换行缓存：只保存每行的字节起止，排版时仅布局可见行。
+#[derive(Debug, Default)]
+pub struct PreviewRowCache {
+    key: Option<PreviewRowKey>,
+    rows: Option<std::rc::Rc<Vec<PreviewRow>>>,
+}
 
 /// 由字体行高与 egui 样式推导出的尺寸，所有控件位置/宽高据此计算，不写死像素。
 struct Metrics {
@@ -113,6 +180,26 @@ fn check_button_width(ui: &Ui, label: &str, m: &Metrics) -> f32 {
     m.icon_w + m.row_text_pad + text_width(ui, label, &m.font) + 2.0 * m.button_pad.x
 }
 
+/// 带前缀标签的处理方式下拉：选中文本显示为“标签：当前项”。
+fn mode_combo(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    modes: &[&str],
+    current: &mut usize,
+    width: f32,
+) {
+    let cur = modes[(*current).min(modes.len() - 1)];
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(format!("{label}：{cur}"))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for (i, mode) in modes.iter().enumerate() {
+                ui.selectable_value(current, i, *mode);
+            }
+        });
+}
+
 pub fn ui(ctx: &Context, app: &mut TypingApp) {
     // 首次打开先隐藏窗口，首帧绘制完成后再显示，避免闪烁。
     let builder = crate::ui::chrome::window_builder(crate::ui::chrome::WindowCfg {
@@ -152,15 +239,31 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
             }
         }
 
+        // 方案只从提示设置里“显示”的卡片取；当前方案被隐藏/删除时回落到第一张显示的。
+        if !app.cfg.hint_cards.iter().any(|c| c.show && c.key == app.push.scheme) {
+            app.push.scheme = app
+                .cfg
+                .hint_cards
+                .iter()
+                .find(|c| c.show)
+                .map(|c| c.key.clone())
+                .unwrap_or_default();
+        }
+
         // 下方选择项与数值随时同步到配置，退出时持久化。
         app.cfg.chars_per_segment = app.push.chars_per_segment;
         app.cfg.shuffle = app.push.shuffle;
+        app.cfg.nfkc = app.push.nfkc;
         app.cfg.space_mode = app.push.space_mode;
-        app.cfg.char_mode = app.push.char_mode;
+        app.cfg.newline_mode = app.push.newline_mode;
+        app.cfg.letter_mode = app.push.letter_mode;
+        app.cfg.digit_mode = app.push.digit_mode;
         app.cfg.record_history = app.push.record_history;
         app.cfg.mode = app.push.mode;
-        app.cfg.scheme = app.push.scheme;
-        app.cfg.hint_card = app.push.scheme.key().to_owned();
+        if let Some(scheme) = WubiScheme::from_key(&app.push.scheme) {
+            app.cfg.scheme = scheme;
+        }
+        app.cfg.hint_card = app.push.scheme.clone();
         app.cfg.symbol_mode = app.push.symbol_mode;
         app.cfg.auto_rule_enabled = app.push.auto_rule_enabled;
         app.cfg.auto_advance = app.push.auto_advance;
@@ -173,6 +276,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
 
         // 圆角底色（透明底，圆角外透出桌面）。
         ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
+        crate::ui::chrome::apply_control_palette(ui);
         let full = ui.max_rect();
         crate::ui::chrome::paint_bg(ui, full, OUTER_BG);
         let title_h = crate::ui::chrome::draw_title_bar(ui, full, "发文", "push");
@@ -233,7 +337,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
             }
         }
 
-        if close_requested || app.push.start_requested.is_some() {
+        if close_requested {
             app.show_push = false;
         }
     });
@@ -380,7 +484,8 @@ fn draw_article_list(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) 
 }
 
 /// 右侧文本区：顶部内容搜索框，下方可直接编辑，字号比界面默认大 1，
-/// 底部为空格 / 标点 / 字符处理下拉与原文/预览切换胶囊。搜索框有内容时，文本区中所有匹配项以黄底高亮。
+/// 底部两行处理方式（NFKC/空格/换行、标点/英文/数字）与上下排列的原文/预览胶囊。
+/// 搜索框有内容时，文本区中所有匹配项以黄底高亮。
 fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
     draw_panel_frame(ui, rect);
     let inner = rect.shrink(m.panel_pad);
@@ -400,63 +505,106 @@ fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
             .desired_width(f32::INFINITY),
     );
 
-    // —— 底部处理方式下拉 ——
+    // —— 底部处理方式：第一行 NFKC / 空格 / 换行，第二行 标点 / 英文 / 数字，
+    //    右侧为上下排列的原文/预览胶囊 ——
+    let row_gap = m.gap;
+    let controls_h = m.row_h * 2.0 + row_gap;
     let controls_rect = Rect::from_min_max(
-        Pos2::new(inner.left(), inner.max.y - m.row_h),
+        Pos2::new(inner.left(), inner.max.y - controls_h),
         inner.max,
     );
+    let (preview_w, preview_h) = preview_switch_size(ui, m);
+    let left_rect = Rect::from_min_max(
+        controls_rect.min,
+        Pos2::new(
+            controls_rect.right() - preview_w - m.gap,
+            controls_rect.bottom(),
+        ),
+    );
+    let nfkc_w = check_button_width(ui, "NFKC标准化", m);
     let space_w = prefixed_combo_width(ui, "空格：", &SPACE_MODES, m);
-    let symbol_w = prefixed_combo_width(ui, "标点：", &SYMBOL_MODES, m);
-    let char_w = prefixed_combo_width(ui, "字符：", &CHAR_MODES, m);
+    let newline_w = prefixed_combo_width(ui, "换行：", &NEWLINE_MODES, m);
+    let symbol_w = prefixed_combo_width(ui, "符号：", &SYMBOL_MODES, m);
+    let letter_w = prefixed_combo_width(ui, "英文：", &LETTER_MODES, m);
+    let digit_w = prefixed_combo_width(ui, "数字：", &DIGIT_MODES, m);
+
     let mut controls_ui = ui.new_child(
         UiBuilder::new()
-            .max_rect(controls_rect)
+            .max_rect(left_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    controls_ui.spacing_mut().item_spacing = egui::vec2(m.gap, row_gap);
+    controls_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = m.gap;
+        if check_button(ui, "NFKC标准化", &app.push.nfkc, nfkc_w, m.row_h, m)
+            .on_hover_text("统一换行符、Tab 转空格、删除 BOM，并做 NFKC 兼容字符折叠")
+            .clicked()
+        {
+            app.push.nfkc = !app.push.nfkc;
+        }
+        mode_combo(
+            ui,
+            "push_space_mode",
+            "空格",
+            &SPACE_MODES,
+            &mut app.push.space_mode,
+            space_w,
+        );
+        mode_combo(
+            ui,
+            "push_newline_mode",
+            "换行",
+            &NEWLINE_MODES,
+            &mut app.push.newline_mode,
+            newline_w,
+        );
+    });
+    controls_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = m.gap;
+        mode_combo(
+            ui,
+            "push_symbol_mode",
+            "符号",
+            &SYMBOL_MODES,
+            &mut app.push.symbol_mode,
+            symbol_w,
+        );
+        mode_combo(
+            ui,
+            "push_letter_mode",
+            "英文",
+            &LETTER_MODES,
+            &mut app.push.letter_mode,
+            letter_w,
+        );
+        mode_combo(
+            ui,
+            "push_digit_mode",
+            "数字",
+            &DIGIT_MODES,
+            &mut app.push.digit_mode,
+            digit_w,
+        );
+    });
+
+    let switch_rect = Rect::from_min_size(
+        Pos2::new(
+            left_rect.right() + m.gap,
+            controls_rect.center().y - preview_h * 0.5,
+        ),
+        Vec2::new(preview_w, preview_h),
+    );
+    let mut switch_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(switch_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    controls_ui.spacing_mut().item_spacing.x = m.gap;
+    draw_preview_switch(&mut switch_ui, app, m);
 
-    let cur_space = SPACE_MODES[app.push.space_mode.min(SPACE_MODES.len() - 1)];
-    egui::ComboBox::from_id_salt("push_space_mode")
-        .selected_text(format!("空格：{cur_space}"))
-        .width(space_w)
-        .show_ui(&mut controls_ui, |ui| {
-            for (i, label) in SPACE_MODES.iter().enumerate() {
-                ui.selectable_value(&mut app.push.space_mode, i, *label);
-            }
-        });
-
-    let cur = SYMBOL_MODES[app.push.symbol_mode.min(SYMBOL_MODES.len() - 1)];
-    egui::ComboBox::from_id_salt("push_symbol_mode")
-        .selected_text(format!("标点：{cur}"))
-        .width(symbol_w)
-        .show_ui(&mut controls_ui, |ui| {
-            for (i, label) in SYMBOL_MODES.iter().enumerate() {
-                ui.selectable_value(&mut app.push.symbol_mode, i, *label);
-            }
-        });
-
-    let cur_char = CHAR_MODES[app.push.char_mode.min(CHAR_MODES.len() - 1)];
-    egui::ComboBox::from_id_salt("push_char_mode")
-        .selected_text(format!("字符：{cur_char}"))
-        .width(char_w)
-        .show_ui(&mut controls_ui, |ui| {
-            for (i, label) in CHAR_MODES.iter().enumerate() {
-                ui.selectable_value(&mut app.push.char_mode, i, *label);
-            }
-        });
-
-    controls_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        draw_preview_switch(ui, app, m);
-    });
-
-    let mut preview_text = app.push.preview.then(|| {
-        transform_text(
-            &app.push.text,
-            app.push.space_mode,
-            app.push.symbol_mode,
-            app.push.char_mode,
-        )
-    });
+    let preview_mode = app.push.preview;
+    if preview_mode {
+        app.push.refresh_preview();
+    }
 
     // —— 文本编辑区 ——
     let editor_rect = Rect::from_min_max(
@@ -475,8 +623,6 @@ fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
         .max(1.0);
     let rows = ((editor_rect.height() / editor_line_h).floor() as usize).max(1);
     let query = app.push.content_filter.clone();
-    // 高亮区间按“文本 + 查询词”缓存：rank 排版每帧都会重跑，命中缓存时省掉全文折叠。
-    let match_cache = &app.push.match_cache;
 
     let editor_color = editor_ui.visuals().text_color();
     let highlight_bg = Color32::from_rgb(0xFF, 0xE3, 0x7A);
@@ -485,104 +631,274 @@ fn draw_editor(app: &mut TypingApp, ui: &mut Ui, rect: Rect, m: &Metrics) {
         m.button_pad.y.round() as i8,
     );
 
-    let editor_id = egui::Id::unique("push_editor");
     crate::ui::typing::apply_scrollbar_colors(&mut editor_ui);
-    egui::ScrollArea::vertical()
-        .id_salt("push_editor_scroll")
-        .auto_shrink([false, false])
-        .show(&mut editor_ui, |ui| {
-            crate::ui::typing::apply_scrollbar_colors(ui);
+    if preview_mode {
+        let preview_rev = app.push.preview_rev;
+        let text: &str = &app.push.preview_text;
+        let matches = {
+            let mut cache = app.push.preview_match_cache.borrow_mut();
+            if query.is_empty() {
+                std::rc::Rc::new(Vec::new())
+            } else if cache.rev != preview_rev || cache.query != query {
+                cache.matches = std::rc::Rc::new(find_matches(text, &query));
+                cache.rev = preview_rev;
+                cache.query = query.clone();
+                cache.matches.clone()
+            } else {
+                cache.matches.clone()
+            }
+        };
+        let row_cache = &app.push.preview_rows;
+        let ppp = editor_ui.ctx().pixels_per_point();
+        let top_pad = edit_margin.top as f32;
+        let bottom_pad = edit_margin.bottom as f32;
+        let min_content_h = editor_ui.available_height().max(editor_line_h);
+        egui::ScrollArea::vertical()
+            .id_salt("push_editor_scroll")
+            .auto_shrink([false, false])
+            .show_viewport(&mut editor_ui, |ui, viewport| {
+                crate::ui::typing::apply_scrollbar_colors(ui);
+                let content_w = ui.available_width().max(1.0);
+                let wrap_w = (content_w - edit_margin.sum().x).max(1.0);
+                let key = PreviewRowKey {
+                    preview_rev,
+                    wrap_bits: wrap_w.to_bits(),
+                    font_id: editor_font.clone(),
+                    ppp_bits: ppp.to_bits(),
+                };
+                let row_list = {
+                    let mut cache = row_cache.borrow_mut();
+                    if cache.key.as_ref() != Some(&key) {
+                        let built = ui.fonts_mut(|fonts| {
+                            crate::ui::typing::build_preview_rows(
+                                text,
+                                &editor_font,
+                                wrap_w,
+                                ppp,
+                                &mut |font, ch| fonts.glyph_width(font, ch),
+                            )
+                        });
+                        cache.key = Some(key);
+                        cache.rows = Some(std::rc::Rc::new(built));
+                    }
+                    cache
+                        .rows
+                        .clone()
+                        .unwrap_or_else(|| std::rc::Rc::new(Vec::new()))
+                };
+                let total_rows = row_list.len();
+                let text_h = total_rows as f32 * editor_line_h;
+                let content_h = (top_pad + text_h + bottom_pad).max(min_content_h);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(content_w, content_h), Sense::hover());
+                let content_min = rect.min;
+                let painter = ui.painter().clone();
+                let text_x = content_min.x + edit_margin.left as f32;
+                let text_top = content_min.y + top_pad;
+                let first = ((((viewport.min.y - top_pad) / editor_line_h).floor() as isize - 1)
+                    .max(0) as usize)
+                    .min(total_rows);
+                let last = ((((viewport.max.y - top_pad) / editor_line_h).ceil() as isize + 1)
+                    .max(1) as usize)
+                    .min(total_rows)
+                    .max(first);
+                for row_idx in first..last {
+                    let row = &row_list[row_idx];
+                    if row.end <= row.start {
+                        continue;
+                    }
+                    let job = build_preview_row_job(
+                        text,
+                        row,
+                        &matches,
+                        &editor_font,
+                        editor_color,
+                        highlight_bg,
+                        editor_line_h,
+                    );
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let pos = Pos2::new(text_x, text_top + row_idx as f32 * editor_line_h);
+                    painter.galley(pos, galley, editor_color);
+                }
+            });
+    } else {
+        let editor_id = egui::Id::unique("push_editor");
+        let match_cache = &app.push.match_cache;
+        let galley_cache = &app.push.editor_galley_cache;
+        let text_rev = app.push.text_rev;
+        let salt = crate::ui::typing::GalleyCache::salt(&(
+            &editor_font,
+            editor_line_h.to_bits(),
+            editor_color.to_srgba_unmultiplied(),
+            highlight_bg.to_srgba_unmultiplied(),
+            &query,
+        ));
+        let changed = {
+            let raw_text = &mut app.push.text;
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
                 let text = buf.as_str();
-                let base = egui::text::TextFormat {
-                    font_id: editor_font.clone(),
-                    color: editor_color,
-                    ..Default::default()
-                };
-                let mut job = egui::text::LayoutJob::default();
-                job.wrap.max_width = wrap_width;
-                job.keep_trailing_whitespace = true;
-                let mut pos = 0usize;
-                let mut cache = match_cache.borrow_mut();
-                if cache.0 != text || cache.1 != query {
-                    cache.2 = find_matches(text, &query);
-                    cache.0 = text.to_owned();
-                    cache.1 = query.clone();
-                }
-                for &(start, end) in &cache.2 {
-                    if start > pos {
-                        job.append(&text[pos..start], 0.0, base.clone());
-                    }
-                    let mut hl = base.clone();
-                    hl.background = highlight_bg;
-                    hl.background_corner_radius = CornerRadius::same(4);
-                    job.append(&text[start..end], 0.0, hl);
-                    pos = end;
-                }
-                if pos < text.len() {
-                    job.append(&text[pos..], 0.0, base);
-                }
-                ui.fonts_mut(|f| f.layout_job(job))
+                galley_cache.borrow_mut().layout(
+                    ui,
+                    text_rev,
+                    salt,
+                    wrap_width,
+                    text,
+                    || {
+                        let base = egui::text::TextFormat {
+                            font_id: editor_font.clone(),
+                            color: editor_color,
+                            line_height: Some(editor_line_h),
+                            ..Default::default()
+                        };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap.max_width = wrap_width;
+                        job.keep_trailing_whitespace = true;
+                        if query.is_empty() {
+                            job.append(text, 0.0, base);
+                        } else {
+                            let hash = fnv1a(text.as_bytes());
+                            let mut cache = match_cache.borrow_mut();
+                            if !cache.valid
+                                || cache.len != text.len()
+                                || cache.hash != hash
+                                || cache.query != query
+                            {
+                                cache.matches = find_matches(text, &query);
+                                cache.valid = true;
+                                cache.len = text.len();
+                                cache.hash = hash;
+                                cache.query = query.clone();
+                            }
+                            let mut pos = 0usize;
+                            for &(start, end) in &cache.matches {
+                                if start > pos {
+                                    job.append(&text[pos..start], 0.0, base.clone());
+                                }
+                                let mut hl = base.clone();
+                                hl.background = highlight_bg;
+                                hl.background_corner_radius = CornerRadius::same(4);
+                                job.append(&text[start..end], 0.0, hl);
+                                pos = end;
+                            }
+                            if pos < text.len() {
+                                job.append(&text[pos..], 0.0, base);
+                            }
+                        }
+                        job
+                    },
+                )
             };
+            egui::ScrollArea::vertical()
+                .id_salt("push_editor_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    crate::ui::typing::apply_scrollbar_colors(ui);
+                    egui::TextEdit::multiline(raw_text)
+                        .id(editor_id)
+                        .font(editor_font.clone())
+                        .frame(egui::Frame::NONE)
+                        .margin(edit_margin)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(rows)
+                        .lock_focus(true)
+                        .layouter(&mut layouter)
+                        .show(ui)
+                        .response
+                        .changed()
+                })
+                .inner
+        };
+        if changed {
+            app.push.text_rev = app.push.text_rev.wrapping_add(1);
+        }
+    }
+}
 
-            if let Some(preview) = preview_text.as_mut() {
-                egui::TextEdit::multiline(preview)
-                    .id(editor_id)
-                    .font(editor_font.clone())
-                    .frame(egui::Frame::NONE)
-                    .margin(edit_margin)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(rows)
-                    .interactive(false)
-                    .layouter(&mut layouter)
-                    .show(ui);
-            } else {
-                egui::TextEdit::multiline(&mut app.push.text)
-                    .id(editor_id)
-                    .font(editor_font.clone())
-                    .frame(egui::Frame::NONE)
-                    .margin(edit_margin)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(rows)
-                    .lock_focus(true)
-                    .layouter(&mut layouter)
-                    .show(ui);
-            }
-        });
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn build_preview_row_job(
+    text: &str,
+    row: &PreviewRow,
+    matches: &[(usize, usize)],
+    font_id: &FontId,
+    color: Color32,
+    highlight_bg: Color32,
+    line_h: f32,
+) -> egui::text::LayoutJob {
+    let base = egui::text::TextFormat {
+        font_id: font_id.clone(),
+        color,
+        line_height: Some(line_h),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.keep_trailing_whitespace = true;
+    if row.end <= row.start {
+        return job;
+    }
+    let mut pos = row.start;
+    let first = matches.partition_point(|m| m.1 <= row.start);
+    for &(ms, me) in &matches[first..] {
+        if ms >= row.end {
+            break;
+        }
+        let start = ms.max(row.start);
+        let end = me.min(row.end);
+        if end <= start {
+            continue;
+        }
+        if start > pos {
+            job.append(&text[pos..start], 0.0, base.clone());
+        }
+        let mut hl = base.clone();
+        hl.background = highlight_bg;
+        hl.background_corner_radius = CornerRadius::same(4);
+        job.append(&text[start..end], 0.0, hl);
+        pos = end;
+    }
+    if pos < row.end {
+        job.append(&text[pos..row.end], 0.0, base);
+    }
+    job
 }
 
 /// 不区分大小写地查找 query 在 text 中所有不重叠匹配的字节区间。
 fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
-    let needle: Vec<char> = query
-        .chars()
-        .map(|c| c.to_lowercase().next().unwrap_or(c))
-        .collect();
+    fn lower_first(c: char) -> char {
+        if c.is_ascii() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    }
+    let needle: Vec<char> = query.chars().map(lower_first).collect();
     if needle.is_empty() {
         return Vec::new();
     }
-    let hay: Vec<(usize, char)> = text
-        .char_indices()
-        .map(|(i, c)| (i, c.to_lowercase().next().unwrap_or(c)))
-        .collect();
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i + needle.len() <= hay.len() {
-        if hay[i..i + needle.len()]
-            .iter()
-            .map(|(_, c)| *c)
-            .eq(needle.iter().copied())
+    // 只保留最近 needle.len() 个字符的滑动窗口，不再把全文展开成 Vec<(usize, char)>。
+    let mut window: std::collections::VecDeque<(usize, usize, char)> =
+        std::collections::VecDeque::with_capacity(needle.len());
+    for (byte_idx, c) in text.char_indices() {
+        window.push_back((byte_idx, byte_idx + c.len_utf8(), lower_first(c)));
+        if window.len() > needle.len() {
+            window.pop_front();
+        }
+        if window.len() == needle.len()
+            && window.iter().map(|(_, _, c)| *c).eq(needle.iter().copied())
         {
-            let start = hay[i].0;
-            let end_idx = i + needle.len();
-            let end = if end_idx < hay.len() {
-                hay[end_idx].0
-            } else {
-                text.len()
-            };
+            let start = window.front().map_or(0, |x| x.0);
+            let end = window.back().map_or(0, |x| x.1);
             out.push((start, end));
-            i = end_idx;
-        } else {
-            i += 1;
+            window.clear();
         }
     }
     out
@@ -591,10 +907,29 @@ fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
 /// 第一行：总字数 / 五笔方案 / 打字模式 / 每段字数 / 换段方式胶囊（最右）。
 /// 返回该行内容的自然宽度（用于计算窗口宽度）。
 fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
-    let count = app.push.text.chars().filter(|c| !c.is_whitespace()).count();
+    let count = app.push.non_whitespace_count();
     let count_w = text_width(ui, &format!("总字数: {count}"), &m.font);
     let seg_label_w = text_width(ui, "每段字数：", &m.font);
-    let scheme_w = combo_width(ui, WubiScheme::ALL.iter().map(|s| s.label()), m);
+    let scheme_options: Vec<(String, String)> = app
+        .cfg
+        .hint_cards
+        .iter()
+        .filter(|c| c.show)
+        .map(|c| (c.key.clone(), c.display_name().to_owned()))
+        .collect();
+    let cur_scheme = scheme_options
+        .iter()
+        .find(|(key, _)| *key == app.push.scheme)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| "（无方案）".to_owned());
+    let scheme_w = combo_width(
+        ui,
+        scheme_options
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .chain(std::iter::once(cur_scheme.as_str())),
+        m,
+    );
     let mode_w = combo_width(ui, Mode::ALL.iter().map(|x| x.label()), m);
     let switch_w = switch_width(ui, m);
     // 每段字数的数值框宽度：随位数变化，最少容纳 3 位数。
@@ -638,13 +973,15 @@ fn draw_stats_row(app: &mut TypingApp, ui: &mut Ui, m: &Metrics) -> f32 {
             ui.data_mut(|d| d.insert_temp(edit_key, focused));
         });
 
-        let cur_scheme = app.push.scheme.label();
         egui::ComboBox::from_id_salt("push_scheme")
             .selected_text(cur_scheme)
             .width(scheme_w)
             .show_ui(ui, |ui| {
-                for scheme in WubiScheme::ALL {
-                    ui.selectable_value(&mut app.push.scheme, scheme, scheme.label());
+                if scheme_options.is_empty() {
+                    ui.label("（没有显示的方案）");
+                }
+                for (key, name) in &scheme_options {
+                    ui.selectable_value(&mut app.push.scheme, key.clone(), name);
                 }
             });
 
@@ -681,8 +1018,8 @@ const SWITCH_LABELS: [&str; 3] = ["自动换段", "手动换段", "条件换段"
 /// 预览方式胶囊的两个选项：原文 / 预览。
 const PREVIEW_LABELS: [&str; 2] = ["原文", "预览"];
 
-/// 换段方式胶囊选中段的底色：比主强调色浅一些。
-const SWITCH_ACCENT: Color32 = Color32::from_rgb(0x5E, 0x93, 0xE0);
+/// 换段方式胶囊选中段的底色。
+const SWITCH_ACCENT: Color32 = crate::ui::chrome::ACCENT;
 
 /// 定宽左对齐文字：位置取整到像素，避免与相邻控件因半像素偏移而粗细不一。
 fn fixed_label(ui: &mut Ui, text: &str, width: f32, height: f32, m: &Metrics) {
@@ -736,82 +1073,91 @@ fn capsule_text_center(seg: Rect, m: &Metrics) -> Pos2 {
     Pos2::new(seg.center().x.round(), seg.center().y - m.line_h * 0.05)
 }
 
-fn preview_switch_segment_widths(ui: &Ui, m: &Metrics) -> (f32, f32) {
+/// 原文/预览纵向胶囊尺寸：两段上下排列，宽度取两段文本较宽者。
+fn preview_switch_size(ui: &Ui, m: &Metrics) -> (f32, f32) {
     let pad = crate::app::SEG_TEXT_PAD;
-    let w1 = (text_width(ui, PREVIEW_LABELS[0], &m.font) + 2.0 * pad).round();
-    let w2 = (text_width(ui, PREVIEW_LABELS[1], &m.font) + 2.0 * pad).round();
-    (w1, w2)
+    let seg_w = (text_width(ui, PREVIEW_LABELS[0], &m.font)
+        .max(text_width(ui, PREVIEW_LABELS[1], &m.font))
+        + 2.0 * pad)
+        .round();
+    let outer = crate::app::SEG_PAD;
+    (seg_w + 2.0 * outer, 2.0 * m.line_h + 2.0 * outer)
 }
 
-/// 编辑区底部控件行所需宽度（空格/标点/字符下拉 + 原文/预览胶囊 + 间距）。
+/// 编辑区底部处理区所需宽度（两行下拉 + 右侧纵向的原文/预览胶囊 + 间距）。
 fn editor_controls_width(ui: &Ui, m: &Metrics) -> f32 {
+    let nfkc_w = check_button_width(ui, "NFKC标准化", m);
     let space_w = prefixed_combo_width(ui, "空格：", &SPACE_MODES, m);
-    let symbol_w = prefixed_combo_width(ui, "标点：", &SYMBOL_MODES, m);
-    let char_w = prefixed_combo_width(ui, "字符：", &CHAR_MODES, m);
-    let (w1, w2) = preview_switch_segment_widths(ui, m);
-    let preview_w = w1 + w2 + 2.0 * crate::app::SEG_PAD;
-    space_w + symbol_w + char_w + preview_w + 3.0 * m.gap
+    let newline_w = prefixed_combo_width(ui, "换行：", &NEWLINE_MODES, m);
+    let symbol_w = prefixed_combo_width(ui, "符号：", &SYMBOL_MODES, m);
+    let letter_w = prefixed_combo_width(ui, "英文：", &LETTER_MODES, m);
+    let digit_w = prefixed_combo_width(ui, "数字：", &DIGIT_MODES, m);
+    let row1 = nfkc_w + space_w + newline_w + 2.0 * m.gap;
+    let row2 = symbol_w + letter_w + digit_w + 2.0 * m.gap;
+    let (preview_w, _) = preview_switch_size(ui, m);
+    row1.max(row2) + m.gap + preview_w
 }
 
-/// 预览方式胶囊：左段「原文」，右段「预览」，点哪段切到哪段。
+/// 预览方式分段控件：上段「原文」，下段「预览」，点哪段切到哪段。
 fn draw_preview_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
     let font = m.font.clone();
-    let (w1, w2) = preview_switch_segment_widths(ui, m);
     let pad = crate::app::SEG_PAD;
     let seg_h = m.line_h;
-    let total_h = seg_h + 2.0 * pad;
-    let total_w = w1 + w2 + 2.0 * pad;
+    let (total_w, total_h) = preview_switch_size(ui, m);
+    let seg_w = total_w - 2.0 * pad;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
     let painter = ui.painter().clone();
+    let outer_radius = (m.line_h * 0.45).round().max(1.0);
+    let inner_radius = (outer_radius - pad).max(1.0);
     painter.rect_filled(
         rect,
-        CornerRadius::same((total_h * 0.5) as u8),
-        Color32::from_gray(226),
+        CornerRadius::same(outer_radius as u8),
+        crate::ui::chrome::CAPSULE_TRACK,
     );
-    let radius = CornerRadius::same((seg_h * 0.5) as u8);
-    let left = Rect::from_min_size(
+    let radius = CornerRadius::same(inner_radius as u8);
+    let top = Rect::from_min_size(
         Pos2::new(rect.left() + pad, rect.top() + pad),
-        Vec2::new(w1, seg_h),
+        Vec2::new(seg_w, seg_h),
     );
-    let right = Rect::from_min_size(
-        Pos2::new(left.right(), left.top()),
-        Vec2::new(w2, seg_h),
+    let bottom = Rect::from_min_size(
+        Pos2::new(top.left(), top.bottom()),
+        Vec2::new(seg_w, seg_h),
     );
     let preview = app.push.preview;
-    let left_resp = ui.interact(left, ui.scope_id().with("push_preview_original"), Sense::click());
-    let right_resp = ui.interact(right, ui.scope_id().with("push_preview_preview"), Sense::click());
+    let top_resp = ui.interact(top, ui.scope_id().with("push_preview_original"), Sense::click());
+    let bottom_resp = ui.interact(bottom, ui.scope_id().with("push_preview_preview"), Sense::click());
     if !preview {
-        painter.rect_filled(left, radius, SWITCH_ACCENT);
-    } else if left_resp.hovered() {
-        painter.rect_filled(left, radius, Color32::from_gray(238));
+        painter.rect_filled(top, radius, SWITCH_ACCENT);
+    } else if top_resp.hovered() {
+        painter.rect_filled(top, radius, crate::ui::chrome::CAPSULE_HOVER);
     }
     if preview {
-        painter.rect_filled(right, radius, SWITCH_ACCENT);
-    } else if right_resp.hovered() {
-        painter.rect_filled(right, radius, Color32::from_gray(238));
+        painter.rect_filled(bottom, radius, SWITCH_ACCENT);
+    } else if bottom_resp.hovered() {
+        painter.rect_filled(bottom, radius, crate::ui::chrome::CAPSULE_HOVER);
     }
 
-    let left_color = if preview { Color32::from_gray(90) } else { Color32::WHITE };
-    let right_color = if preview { Color32::WHITE } else { Color32::from_gray(90) };
+    let top_color = if preview { Color32::from_gray(90) } else { Color32::WHITE };
+    let bottom_color = if preview { Color32::WHITE } else { Color32::from_gray(90) };
     painter.text(
-        capsule_text_center(left, m),
+        capsule_text_center(top, m),
         Align2::CENTER_CENTER,
         PREVIEW_LABELS[0],
         font.clone(),
-        left_color,
+        top_color,
     );
     painter.text(
-        capsule_text_center(right, m),
+        capsule_text_center(bottom, m),
         Align2::CENTER_CENTER,
         PREVIEW_LABELS[1],
         font,
-        right_color,
+        bottom_color,
     );
 
-    if left_resp.clicked() {
+    if top_resp.clicked() {
         app.push.preview = false;
     }
-    if right_resp.clicked() {
+    if bottom_resp.clicked() {
         app.push.preview = true;
     }
 }
@@ -829,7 +1175,7 @@ fn draw_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
     painter.rect_filled(
         rect,
         CornerRadius::same((total_h * 0.5) as u8),
-        Color32::from_gray(226),
+        crate::ui::chrome::CAPSULE_TRACK,
     );
     let radius = CornerRadius::same((seg_h * 0.5) as u8);
     let selected = advance_mode(app);
@@ -849,7 +1195,7 @@ fn draw_switch(ui: &mut Ui, app: &mut TypingApp, m: &Metrics) {
         if i == selected {
             painter.rect_filled(seg, radius, SWITCH_ACCENT);
         } else if resp.hovered() {
-            painter.rect_filled(seg, radius, Color32::from_gray(238));
+            painter.rect_filled(seg, radius, crate::ui::chrome::CAPSULE_HOVER);
         }
         let color = if i == selected {
             Color32::WHITE
@@ -1064,17 +1410,18 @@ fn check_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter().clone();
     let vis = ui.style().interact(&resp);
-    // 未选中时统一使用 #F4F4F4 底色。
-    let fill = if *checked {
-        vis.weak_bg_fill
+    let fill = if resp.is_pointer_button_down_on() {
+        crate::ui::chrome::BUTTON_ACTIVE
+    } else if resp.hovered() {
+        crate::ui::chrome::CHECK_BUTTON_HOVER
     } else {
-        Color32::from_rgb(0xF4, 0xF4, 0xF4)
+        crate::ui::chrome::CHECK_BUTTON_BG
     };
     painter.rect(
         rect,
         vis.corner_radius,
         fill,
-        vis.bg_stroke,
+        Stroke::new(1.0, crate::ui::chrome::BUTTON_BORDER),
         StrokeKind::Inside,
     );
 
@@ -1134,55 +1481,35 @@ fn paint_check_box(painter: &egui::Painter, box_rect: Rect, checked: bool) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_symbols(text: &mut String, mode: usize) {
     match mode {
+        // 转全角：ASCII 符号 → Unicode 全角形式（U+FF01..U+FF5E）。
         1 => {
             *text = text
                 .chars()
-                .map(|c| match c {
-                    '，' => ',',
-                    '。' => '.',
-                    '！' => '!',
-                    '？' => '?',
-                    '；' => ';',
-                    '：' => ':',
-                    '、' => ',',
-                    '“' | '”' => '"',
-                    '‘' | '’' => '\'',
-                    '（' => '(',
-                    '）' => ')',
-                    '【' | '】' => '[',
-                    '《' | '》' | '〈' | '〉' => '<',
-                    '「' | '」' | '『' | '』' => '"',
-                    '—' | '…' => '-',
-                    '～' => '~',
-                    '＠' => '@',
-                    '＃' => '#',
-                    '＆' => '&',
-                    '％' => '%',
-                    '￥' => '$',
-                    '·' => '.',
-                    _ => c,
+                .map(|c| {
+                    if c.is_ascii_punctuation() {
+                        char::from_u32(c as u32 + 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
                 })
                 .collect();
         }
+        // 转半角：Unicode 全角符号（U+FF01..U+FF5E）→ ASCII 对应符号。
         2 => {
             *text = text
                 .chars()
-                .map(|c| match c {
-                    ',' => '，',
-                    '.' => '。',
-                    '!' => '！',
-                    '?' => '？',
-                    ';' => '；',
-                    ':' => '：',
-                    '(' => '（',
-                    ')' => '）',
-                    '[' => '【',
-                    ']' => '】',
-                    '"' => '“',
-                    '\'' => '‘',
-                    _ => c,
+                .map(|c| {
+                    let cp = c as u32;
+                    if (0xFF01..=0xFF5E).contains(&cp) {
+                        let a = char::from_u32(cp - 0xFEE0).unwrap_or(c);
+                        if a.is_ascii_punctuation() {
+                            return a;
+                        }
+                    }
+                    c
                 })
                 .collect();
         }
@@ -1193,51 +1520,249 @@ pub(crate) fn apply_symbols(text: &mut String, mode: usize) {
     }
 }
 
-pub(crate) fn transform_text(
-    raw: &str,
-    space_mode: usize,
-    symbol_mode: usize,
-    char_mode: usize,
-) -> String {
-    let mut text = crate::model::text::normalize(raw);
-    if space_mode != 0 {
-        apply_spaces(&mut text, space_mode);
-    }
-    if symbol_mode != 0 {
-        apply_symbols(&mut text, symbol_mode);
-    }
-    if char_mode != 0 {
-        apply_chars(&mut text, char_mode);
-    }
-    text
+/// 发文格式处理选项（预览与正式发文共用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FormatOptions {
+    pub nfkc: bool,
+    pub space_mode: usize,
+    pub newline_mode: usize,
+    pub symbol_mode: usize,
+    pub letter_mode: usize,
+    pub digit_mode: usize,
 }
 
-pub(crate) fn apply_chars(text: &mut String, mode: usize) {
+impl FormatOptions {
+    pub(crate) fn from_push(p: &crate::app::PushState) -> Self {
+        Self {
+            nfkc: p.nfkc,
+            space_mode: p.space_mode,
+            newline_mode: p.newline_mode,
+            symbol_mode: p.symbol_mode,
+            letter_mode: p.letter_mode,
+            digit_mode: p.digit_mode,
+        }
+    }
+}
+
+pub(crate) fn transform_text(raw: &str, opts: &FormatOptions) -> String {
+    let has_post = opts.space_mode != 0
+        || opts.newline_mode != 0
+        || opts.symbol_mode != 0
+        || opts.letter_mode != 0
+        || opts.digit_mode != 0;
+    if opts.nfkc {
+        let normalized = crate::model::text::normalize(raw);
+        if !has_post {
+            return normalized;
+        }
+        apply_format_transforms(&normalized, opts)
+    } else if !has_post {
+        raw.to_owned()
+    } else {
+        apply_format_transforms(raw, opts)
+    }
+}
+
+/// 在 NFKC 之后按“空格 → 换行 → 符号 → 英文 → 数字”的顺序单遍完成其余转换：
+/// 只分配一次结果字符串，不再每个选项各复制一遍全文。
+fn apply_format_transforms(src: &str, opts: &FormatOptions) -> String {
+    fn map_char(mut c: char, opts: &FormatOptions) -> Option<char> {
+        match opts.symbol_mode {
+            1 => {
+                if c.is_ascii_punctuation() {
+                    c = char::from_u32(c as u32 + 0xFEE0).unwrap_or(c);
+                }
+            }
+            2 => {
+                let cp = c as u32;
+                if (0xFF01..=0xFF5E).contains(&cp) {
+                    let a = char::from_u32(cp - 0xFEE0).unwrap_or(c);
+                    if a.is_ascii_punctuation() {
+                        c = a;
+                    }
+                }
+            }
+            3 => {
+                if is_punctuation(c) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        match opts.letter_mode {
+            1 => {
+                if c.is_ascii_alphabetic() {
+                    c = char::from_u32(c as u32 + 0xFEE0).unwrap_or(c);
+                }
+            }
+            2 => {
+                if ('\u{FF21}'..='\u{FF3A}').contains(&c)
+                    || ('\u{FF41}'..='\u{FF5A}').contains(&c)
+                {
+                    c = char::from_u32(c as u32 - 0xFEE0).unwrap_or(c);
+                }
+            }
+            _ => {}
+        }
+        match opts.digit_mode {
+            1 => {
+                if c.is_ascii_digit() {
+                    c = char::from_u32(c as u32 + 0xFEE0).unwrap_or(c);
+                }
+            }
+            2 => {
+                if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+                    c = char::from_u32(c as u32 - 0xFEE0).unwrap_or(c);
+                }
+            }
+            _ => {}
+        }
+        Some(c)
+    }
+
+    let map_space = |c: char| match opts.space_mode {
+        1 if c == ' ' => '\u{3000}',
+        2 if c == '\u{3000}' => ' ',
+        _ => c,
+    };
+
+    let mut out = String::with_capacity(src.len());
+    // 空格“去除”先于换行处理，会把换行一并删掉，之后无需再做换行处理。
+    if opts.space_mode == 3 {
+        for c in src.chars() {
+            if c.is_whitespace() {
+                continue;
+            }
+            if let Some(c) = map_char(map_space(c), opts) {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+
+    let mut chars = src.chars().peekable();
+    let mut prev_newline = false;
+    while let Some(c) = chars.next() {
+        let c = map_space(c);
+        match opts.newline_mode {
+            1 => {
+                if is_newline_char(c) {
+                    // CRLF 视为一个换行。
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if !prev_newline {
+                        out.push('\n');
+                    }
+                    prev_newline = true;
+                    continue;
+                }
+                prev_newline = false;
+            }
+            2 => {
+                if is_newline_char(c) {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = map_char(c, opts) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_newline_char(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{000B}' | '\u{000C}'
+    )
+}
+
+/// 换行处理：1 去重复（连续多个换行合并成一个 `\n`） / 2 去除（删掉所有换行）。
+#[cfg(test)]
+pub(crate) fn apply_newlines(text: &mut String, mode: usize) {
     match mode {
-        1 => *text = text.chars().map(to_fullwidth_alnum).collect(),
-        2 => *text = text.chars().map(to_halfwidth_alnum).collect(),
+        1 => {
+            let mut out = String::with_capacity(text.len());
+            let mut chars = text.chars().peekable();
+            let mut prev_newline = false;
+            while let Some(c) = chars.next() {
+                if is_newline_char(c) {
+                    // CRLF 视为一个换行。
+                    if c == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if !prev_newline {
+                        out.push('\n');
+                    }
+                    prev_newline = true;
+                } else {
+                    out.push(c);
+                    prev_newline = false;
+                }
+            }
+            *text = out;
+        }
+        2 => text.retain(|c| !is_newline_char(c)),
         _ => {}
     }
 }
 
-fn to_fullwidth_alnum(c: char) -> char {
-    match c {
-        '0'..='9' | 'A'..='Z' | 'a'..='z' => {
-            char::from_u32(c as u32 + 0xFEE0).unwrap_or(c)
+/// 英文全半角转换：1 转全角 / 2 转半角。
+#[cfg(test)]
+pub(crate) fn apply_letters(text: &mut String, mode: usize) {
+    match mode {
+        1 => {
+            *text = text
+                .chars()
+                .map(|c| match c {
+                    'A'..='Z' | 'a'..='z' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
         }
-        _ => c,
+        2 => {
+            *text = text
+                .chars()
+                .map(|c| match c {
+                    'Ａ'..='Ｚ' | 'ａ'..='ｚ' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        _ => {}
     }
 }
 
-fn to_halfwidth_alnum(c: char) -> char {
-    match c {
-        '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ' => {
-            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+/// 数字全半角转换：1 转全角 / 2 转半角。
+#[cfg(test)]
+pub(crate) fn apply_digits(text: &mut String, mode: usize) {
+    match mode {
+        1 => {
+            *text = text
+                .chars()
+                .map(|c| match c {
+                    '0'..='9' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
         }
-        _ => c,
+        2 => {
+            *text = text
+                .chars()
+                .map(|c| match c {
+                    '０'..='９' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                    _ => c,
+                })
+                .collect();
+        }
+        _ => {}
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_spaces(text: &mut String, mode: usize) {
     match mode {
         1 => {
@@ -1260,7 +1785,7 @@ pub(crate) fn apply_spaces(text: &mut String, mode: usize) {
 }
 
 fn is_punctuation(c: char) -> bool {
-    matches!(
+    if matches!(
         c,
         '，' | '。'
             | '！'
@@ -1289,6 +1814,13 @@ fn is_punctuation(c: char) -> bool {
             | '～'
             | '·'
     ) || c.is_ascii_punctuation()
+        || ('\u{FF61}'..='\u{FF65}').contains(&c)
+    {
+        return true;
+    }
+    let cp = c as u32;
+    (0xFF01..=0xFF5E).contains(&cp)
+        && char::from_u32(cp - 0xFEE0).is_some_and(|a| a.is_ascii_punctuation())
 }
 
 #[cfg(test)]
@@ -1297,22 +1829,65 @@ mod tests {
 
     #[test]
     fn symbol_conversions() {
-        let mut s = "你好，世界！".to_owned();
+        let mut s = "你好,世界!".to_owned();
         apply_symbols(&mut s, 1);
-        assert_eq!(s, "你好,世界!");
-        apply_symbols(&mut s, 2);
         assert_eq!(s, "你好，世界！");
+        apply_symbols(&mut s, 2);
+        assert_eq!(s, "你好,世界!");
         apply_symbols(&mut s, 3);
         assert_eq!(s, "你好世界");
     }
 
     #[test]
-    fn char_conversions() {
+    fn fullwidth_symbols_use_strict_forms() {
+        let mut s = "a,b.c!d?e:f;g(h)i[j]k~l".to_owned();
+        apply_symbols(&mut s, 1);
+        assert_eq!(s, "a，b．c！d？e：f；g（h）i［j］k～l");
+        apply_symbols(&mut s, 2);
+        assert_eq!(s, "a,b.c!d?e:f;g(h)i[j]k~l");
+        // 。、“”《》… 等不是全角形式，保持不变。
+        let mut s = "你好。世界、“引号”《书名》——省略…".to_owned();
+        let raw = s.clone();
+        apply_symbols(&mut s, 1);
+        assert_eq!(s, raw);
+        apply_symbols(&mut s, 2);
+        assert_eq!(s, raw);
+    }
+
+    #[test]
+    fn symbol_removal_handles_fullwidth_and_halfwidth_punctuation_without_nfkc() {
+        let opts = FormatOptions {
+            symbol_mode: 3,
+            ..Default::default()
+        };
+        assert_eq!(transform_text("甲．乙＋丙＃丁｡戊､己", &opts), "甲乙丙丁戊己");
+    }
+
+    #[test]
+    fn letter_and_digit_conversions() {
         let mut s = "abc 123，XY".to_owned();
-        apply_chars(&mut s, 1);
+        apply_letters(&mut s, 1);
+        assert_eq!(s, "ａｂｃ 123，ＸＹ");
+        apply_digits(&mut s, 1);
         assert_eq!(s, "ａｂｃ １２３，ＸＹ");
-        apply_chars(&mut s, 2);
+        apply_letters(&mut s, 2);
+        assert_eq!(s, "abc １２３，XY");
+        apply_digits(&mut s, 2);
         assert_eq!(s, "abc 123，XY");
+    }
+
+    #[test]
+    fn newline_conversions() {
+        let raw = "a\n\n\nb\r\n\r\nc\rd";
+        let mut s = raw.to_owned();
+        apply_newlines(&mut s, 1);
+        assert_eq!(s, "a\nb\nc\nd");
+        let mut s = raw.to_owned();
+        apply_newlines(&mut s, 2);
+        assert_eq!(s, "abcd");
+        let mut s = raw.to_owned();
+        apply_newlines(&mut s, 0);
+        assert_eq!(s, raw);
     }
 
     #[test]
@@ -1328,6 +1903,113 @@ mod tests {
 
     #[test]
     fn transform_text_combines_options() {
-        assert_eq!(transform_text("A1 你好，世界！", 3, 1, 1), "Ａ１你好,世界!");
+        let opts = FormatOptions {
+            nfkc: true,
+            space_mode: 3,
+            newline_mode: 0,
+            symbol_mode: 2,
+            letter_mode: 1,
+            digit_mode: 1,
+        };
+        assert_eq!(transform_text("A1 你好，世界！", &opts), "Ａ１你好,世界!");
+    }
+
+    #[test]
+    fn transform_text_without_nfkc_keeps_raw_text() {
+        let raw = "ａｂｃ\r\n　｡";
+        assert_eq!(transform_text(raw, &FormatOptions::default()), raw);
+        let opts = FormatOptions {
+            nfkc: true,
+            ..Default::default()
+        };
+        assert_eq!(transform_text(raw, &opts), "abc\n 。");
+    }
+
+    #[test]
+    fn split_segments_keeps_translated_punctuation() {
+        let opts = FormatOptions {
+            symbol_mode: 1,
+            ..Default::default()
+        };
+        let text = transform_text("甲乙:丙，丁", &opts);
+        assert_eq!(text, "甲乙：丙，丁");
+        let segs = crate::model::text::split_segments(&text, 2);
+        assert_eq!(segs.concat(), "甲乙：丙，丁");
+    }
+
+    #[test]
+    fn find_matches_is_case_insensitive_and_non_overlapping() {
+        assert_eq!(find_matches("AbcabcABC", "abc"), vec![(0, 3), (3, 6), (6, 9)]);
+        assert_eq!(find_matches("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+        assert_eq!(find_matches("你好世界你好", "你好"), vec![(0, 6), (12, 18)]);
+        assert_eq!(find_matches("a你b", "你"), vec![(1, 4)]);
+        assert_eq!(find_matches("abc", "ABCD"), Vec::new());
+        assert_eq!(find_matches("abc", ""), Vec::new());
+        assert_eq!(find_matches("", "a"), Vec::new());
+    }
+
+    #[test]
+    fn transform_text_matches_sequential_passes() {
+        fn reference(raw: &str, opts: &FormatOptions) -> String {
+            let mut text = if opts.nfkc {
+                crate::model::text::normalize(raw)
+            } else {
+                raw.to_owned()
+            };
+            if opts.space_mode != 0 {
+                apply_spaces(&mut text, opts.space_mode);
+            }
+            if opts.newline_mode != 0 {
+                apply_newlines(&mut text, opts.newline_mode);
+            }
+            if opts.symbol_mode != 0 {
+                apply_symbols(&mut text, opts.symbol_mode);
+            }
+            if opts.letter_mode != 0 {
+                apply_letters(&mut text, opts.letter_mode);
+            }
+            if opts.digit_mode != 0 {
+                apply_digits(&mut text, opts.digit_mode);
+            }
+            text
+        }
+        let raws = [
+            "A1 a,b\r\n\r\nC\tD",
+            "你好，世界！\n\n 123",
+            "\r\n \u{3000}abc..\r\n",
+            "甲．乙＋丙＃丁｡戊､己",
+            "x\n,\ny\r\nz",
+        ];
+        let opts_list = [
+            FormatOptions::default(),
+            FormatOptions { nfkc: true, ..Default::default() },
+            FormatOptions { space_mode: 1, ..Default::default() },
+            FormatOptions { space_mode: 2, ..Default::default() },
+            FormatOptions { space_mode: 3, ..Default::default() },
+            FormatOptions { newline_mode: 1, ..Default::default() },
+            FormatOptions { newline_mode: 2, ..Default::default() },
+            FormatOptions { symbol_mode: 1, ..Default::default() },
+            FormatOptions { symbol_mode: 2, ..Default::default() },
+            FormatOptions { symbol_mode: 3, ..Default::default() },
+            FormatOptions { letter_mode: 1, ..Default::default() },
+            FormatOptions { letter_mode: 2, ..Default::default() },
+            FormatOptions { digit_mode: 1, ..Default::default() },
+            FormatOptions { digit_mode: 2, ..Default::default() },
+            FormatOptions { space_mode: 1, newline_mode: 1, symbol_mode: 3, letter_mode: 1, digit_mode: 1, nfkc: false },
+            FormatOptions { space_mode: 2, newline_mode: 2, symbol_mode: 1, letter_mode: 2, digit_mode: 2, nfkc: false },
+            FormatOptions { space_mode: 3, newline_mode: 1, symbol_mode: 2, letter_mode: 1, digit_mode: 2, nfkc: false },
+            FormatOptions { space_mode: 1, newline_mode: 1, symbol_mode: 2, letter_mode: 2, digit_mode: 1, nfkc: true },
+            FormatOptions { space_mode: 0, newline_mode: 1, symbol_mode: 3, letter_mode: 0, digit_mode: 0, nfkc: false },
+            FormatOptions { space_mode: 3, newline_mode: 2, symbol_mode: 3, letter_mode: 1, digit_mode: 1, nfkc: true },
+        ];
+        for raw in raws {
+            for opts in &opts_list {
+                assert_eq!(
+                    transform_text(raw, opts),
+                    reference(raw, opts),
+                    "raw={raw:?} opts={opts:?}"
+                );
+            }
+        }
     }
 }

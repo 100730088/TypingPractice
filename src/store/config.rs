@@ -36,6 +36,17 @@ pub struct HintCardCfg {
     pub show: bool,
 }
 
+impl HintCardCfg {
+    /// 显示用名称：方案名为空时退回 key。
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.key
+        } else {
+            &self.name
+        }
+    }
+}
+
 fn default_hint_cards() -> Vec<HintCardCfg> {
     [
         ("wubi86", "五笔86", "wubi86_spelling.txt"),
@@ -186,12 +197,27 @@ pub struct Config {
     /// 未达条件时的处理方式。
     #[serde(default)]
     pub else_action: ElseAction,
-    /// 发文窗口“标点”下拉选中的方式（索引到 push::SYMBOL_MODES）。
+    /// 发文窗口“符号”下拉选中的方式（索引到 push::SYMBOL_MODES）。
     #[serde(default)]
     pub symbol_mode: usize,
-    /// 发文窗口“字符”下拉选中的方式（索引到 push::CHAR_MODES）。
+    /// 发文窗口“NFKC”开关：统一换行/Tab/去 BOM 并做 NFKC 兼容字符折叠。
     #[serde(default)]
-    pub char_mode: usize,
+    pub nfkc: bool,
+    /// 发文窗口“换行”下拉选中的方式（索引到 push::NEWLINE_MODES）。
+    #[serde(default)]
+    pub newline_mode: usize,
+    /// 发文窗口“英文”下拉选中的方式（索引到 push::LETTER_MODES）。
+    #[serde(default)]
+    pub letter_mode: usize,
+    /// 发文窗口“数字”下拉选中的方式（索引到 push::DIGIT_MODES）。
+    #[serde(default)]
+    pub digit_mode: usize,
+    /// 配置文件版本，用于旧配置语义迁移；当前为 1。
+    #[serde(default)]
+    pub config_version: u32,
+    /// 旧版“字符”下拉（已拆为英文/数字），仅用于迁移旧配置，不再写出。
+    #[serde(default, rename = "char_mode", skip_serializing)]
+    pub legacy_char_mode: Option<usize>,
     /// 提示设置的码表卡片列表（放最后，TOML 要求表数组写在标量字段之后）。
     #[serde(default = "default_hint_cards")]
     pub hint_cards: Vec<HintCardCfg>,
@@ -291,7 +317,12 @@ impl Default for Config {
             cond_value2: 0.0,
             else_action: ElseAction::Shuffle,
             symbol_mode: 0,
-            char_mode: 0,
+            nfkc: false,
+            newline_mode: 0,
+            letter_mode: 0,
+            digit_mode: 0,
+            config_version: 1,
+            legacy_char_mode: None,
         }
     }
 }
@@ -315,10 +346,35 @@ impl Config {
             return Self::default();
         };
         match toml::from_str::<Config>(&text) {
-            Ok(cfg) => cfg,
+            Ok(mut cfg) => {
+                cfg.migrate_legacy();
+                cfg
+            }
             Err(e) => {
                 eprintln!("[config] 解析失败，使用默认配置: {}", e);
                 Self::default()
+            }
+        }
+    }
+
+    /// 旧配置迁移：
+    /// - “标点”下拉改名为“符号”且顺序变为 不处理/转全角/转半角/去除，
+    ///   旧值 1 = 转英文（现转半角）、2 = 转中文（现转全角）需要互换；
+    /// - 旧版“字符”下拉拆成英文/数字两个：旧值非零且新项都未设置时，两边同时沿用旧值。
+    fn migrate_legacy(&mut self) {
+        if self.config_version < 1 {
+            self.symbol_mode = match self.symbol_mode {
+                1 => 2,
+                2 => 1,
+                n => n,
+            };
+            self.config_version = 1;
+        }
+        if let Some(mode) = self.legacy_char_mode.take() {
+            let mode = mode.min(2);
+            if self.letter_mode == 0 && self.digit_mode == 0 && mode != 0 {
+                self.letter_mode = mode;
+                self.digit_mode = mode;
             }
         }
     }
@@ -365,6 +421,29 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).expect("配置应能序列化");
         let parsed: Config = toml::from_str(&text).expect("序列化结果应能解析回 Config");
         assert_eq!(parsed.input_mode, InputMode::Overlay);
+    }
+
+    #[test]
+    fn legacy_symbol_mode_swaps_full_and_half_width() {
+        let mut cfg: Config = toml::from_str("symbol_mode = 1\n").expect("旧配置应能解析");
+        cfg.migrate_legacy();
+        assert_eq!(cfg.symbol_mode, 2);
+        let mut cfg: Config = toml::from_str("symbol_mode = 2\n").expect("旧配置应能解析");
+        cfg.migrate_legacy();
+        assert_eq!(cfg.symbol_mode, 1);
+        let cfg: Config =
+            toml::from_str("symbol_mode = 1\nconfig_version = 1\n").expect("新配置应能解析");
+        assert_eq!(cfg.symbol_mode, 1);
+    }
+
+    #[test]
+    fn legacy_char_mode_splits_into_letter_and_digit() {
+        let mut cfg: Config = toml::from_str("char_mode = 2\n").expect("旧配置应能解析");
+        cfg.migrate_legacy();
+        assert_eq!(cfg.letter_mode, 2);
+        assert_eq!(cfg.digit_mode, 2);
+        let saved = toml::to_string_pretty(&cfg).expect("应能序列化");
+        assert!(!saved.contains("char_mode"), "旧字段不应再写出");
     }
 
     #[test]

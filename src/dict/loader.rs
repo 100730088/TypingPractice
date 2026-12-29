@@ -1,7 +1,6 @@
-//! 码表 / 拼音数据加载与解析。
+//! 码表加载与解析。
 //! 数据格式与 WindInput_Dict 一致：
 //!   五笔拆字: 字符<TAB>字根序列(PUA)<TAB>编码<TAB>U+码点
-//!   拼音反查: U+XXXX: py1,py2  # 汉字
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,14 +23,6 @@ impl WubiScheme {
         WubiScheme::Wubi06,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            WubiScheme::Wubi86 => "五笔86",
-            WubiScheme::Wubi98 => "五笔98",
-            WubiScheme::Wubi06 => "五笔06",
-        }
-    }
-
     /// 对应的提示设置卡片 key（默认三张卡片用同一组 key）。
     pub fn key(self) -> &'static str {
         match self {
@@ -39,6 +30,10 @@ impl WubiScheme {
             WubiScheme::Wubi98 => "wubi98",
             WubiScheme::Wubi06 => "wubi06",
         }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|s| s.key() == key)
     }
 }
 
@@ -263,57 +258,6 @@ fn parse_wubi(text: &str) -> WubiTable {
     table.finish()
 }
 
-fn parse_pinyin(text: &str) -> HashMap<char, Vec<String>> {
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let head = line.split('#').next().unwrap_or("").trim();
-        let Some((code, pinyins)) = head.split_once(':') else {
-            continue;
-        };
-        let hex = code.trim().trim_start_matches("U+").trim_start_matches("u+");
-        let Ok(cp) = u32::from_str_radix(hex, 16) else {
-            continue;
-        };
-        let Some(ch) = char::from_u32(cp) else {
-            continue;
-        };
-        let list: Vec<String> = pinyins
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !list.is_empty() {
-            map.insert(ch, list);
-        }
-    }
-    map
-}
-
-/// 去掉声调符号，便于显示/搜索无调拼音（如 gōng → gong）。
-fn plain_pinyin(s: &str) -> String {
-    s.trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            'ā' | 'á' | 'ǎ' | 'à' | 'ä' | 'â' | 'ã' | 'å' => Some('a'),
-            'ē' | 'é' | 'ě' | 'è' | 'ë' | 'ê' => Some('e'),
-            'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => Some('e'),
-            'ī' | 'í' | 'ǐ' | 'ì' | 'ï' | 'î' => Some('i'),
-            'ō' | 'ó' | 'ǒ' | 'ò' | 'ö' | 'ô' | 'õ' => Some('o'),
-            'ū' | 'ú' | 'ǔ' | 'ù' | 'û' => Some('u'),
-            'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' | 'ü' => Some('v'),
-            'ń' | 'ň' | 'ǹ' => Some('n'),
-            'ḿ' => Some('m'),
-            c if c.is_ascii() => Some(c),
-            _ => None,
-        })
-        .collect()
-}
-
 /// 当前字的提示信息。
 #[derive(Debug, Clone, Default)]
 pub struct Hint {
@@ -321,27 +265,22 @@ pub struct Hint {
     pub code: String,
     /// 字根序列（PUA 字符，用字根字体渲染）。
     pub roots: String,
-    /// 拼音（带调，取最常用读音）。
-    pub pinyin: String,
-    /// 拼音（无调）。
-    pub pinyin_plain: String,
 }
 
-/// 全部字典数据。
+/// 字典数据。
 #[derive(Debug, Default)]
 pub struct Dict {
     /// 按提示设置卡片的 key 存码表（只保留正在使用的那一套，三套同时驻留约 14MB）。
     tables: HashMap<String, WubiTable>,
-    pinyin: HashMap<char, Vec<String>>,
 }
 
 impl Dict {
-    /// 加载当前在用的一套码表（约 1MB 文本，后台线程调用）与拼音表。
+    /// 加载当前在用的一套码表（约 1MB 文本，后台线程调用）。
     /// 三套码表结构与内容完全相同、只是编码不同，用到哪套才解析哪套，
     /// 切换方案时由调用方重新加载。
     pub fn load(cards: &[HintCardCfg], active_key: &str) -> Self {
         let mut dict = Dict::default();
-        if let Some(card) = cards.iter().find(|c| c.key == active_key) {
+        if let Some(card) = cards.iter().find(|c| c.show && c.key == active_key) {
             if !card.spelling_path.trim().is_empty() {
                 let path = resolve_path(&card.spelling_path);
                 match std::fs::read_to_string(&path) {
@@ -354,15 +293,10 @@ impl Dict {
                 }
             }
         }
-        let path = resolve_path("字根编码/pinyin_map.txt");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => dict.pinyin = parse_pinyin(&text),
-            Err(e) => eprintln!("[dict] 读取拼音表失败: {}", e),
-        }
         dict
     }
 
-    /// 查询某个字在指定卡片码表下的编码 / 字根 / 拼音。
+    /// 查询某个字在指定卡片码表下的编码 / 字根。
     pub fn hint(&self, card_key: &str, ch: char) -> Option<Hint> {
         let mut hint = Hint::default();
         if let Some(table) = self.tables.get(card_key) {
@@ -373,13 +307,7 @@ impl Dict {
                 }
             }
         }
-        if let Some(pys) = self.pinyin.get(&ch) {
-            if let Some(py) = pys.first() {
-                hint.pinyin = py.clone();
-                hint.pinyin_plain = plain_pinyin(py);
-            }
-        }
-        if hint.code.is_empty() && hint.roots.is_empty() && hint.pinyin.is_empty() {
+        if hint.code.is_empty() && hint.roots.is_empty() {
             None
         } else {
             Some(hint)
@@ -387,13 +315,17 @@ impl Dict {
     }
 
     /// 理论码长：文本中各字“最短可输入编码”（含一级 / 二级 / 三级简码）长度的平均值。
-    pub fn theoretical_code_length(&self, scheme: WubiScheme, text: &str) -> f64 {
-        let Some(table) = self.tables.get(scheme.key()) else {
+    pub fn theoretical_code_length(
+        &self,
+        card_key: &str,
+        text: impl IntoIterator<Item = char>,
+    ) -> f64 {
+        let Some(table) = self.tables.get(card_key) else {
             return 0.0;
         };
         let mut total = 0usize;
         let mut count = 0usize;
-        for ch in text.chars() {
+        for ch in text {
             if let Some(len) = table.shortest_code_len(ch) {
                 total += len;
                 count += 1;
@@ -429,16 +361,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_pinyin_multi() {
-        let text = "# 注释\nU+3007: líng,yuán,xīng  # 〇\n";
-        let map = parse_pinyin(text);
-        assert_eq!(map.get(&'〇').unwrap(), &["líng", "yuán", "xīng"]);
-    }
-
-    #[test]
-    fn plain_pinyin_strips_tones() {
-        assert_eq!(plain_pinyin("líng"), "ling");
-        assert_eq!(plain_pinyin("lǜ"), "lv");
+    fn hidden_card_is_not_loaded() {
+        let mut cards = crate::store::Config::default().hint_cards;
+        cards.iter_mut().find(|c| c.key == "wubi86").unwrap().show = false;
+        let dict = Dict::load(&cards, "wubi86");
+        assert!(!dict.is_ready(), "未勾选显示的卡片不应加载码表");
+        assert!(dict.hint("wubi86", '为').is_none());
     }
 
     #[test]
@@ -465,10 +393,10 @@ mod tests {
         }
 
         // 理论码长可计算（"字的"两字）。
-        let len = dict.theoretical_code_length(WubiScheme::Wubi86, "字为");
+        let len = dict.theoretical_code_length("wubi86", "字为".chars());
         assert!(len > 0.0 && len <= 4.0, "理论码长应在合理范围: {}", len);
         // 一级简码练习按 1 码计，而不是全码的 3~4 码。
-        let level1 = dict.theoretical_code_length(WubiScheme::Wubi86, "一地在要工");
+        let level1 = dict.theoretical_code_length("wubi86", "一地在要工".chars());
         assert!((level1 - 1.0).abs() < 1e-9, "一级简码理论码长应为 1: {level1}");
     }
 

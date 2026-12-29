@@ -94,6 +94,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         let desired_size: Option<Vec2>;
 
         let gap = ui.spacing().item_spacing.x;
+        crate::ui::chrome::apply_control_palette(ui);
         let full = ui.max_rect();
         crate::ui::chrome::paint_bg(ui, full, OUTER_BG);
         let title_h = crate::ui::chrome::draw_title_bar(ui, full, "界面设置", "interface_settings");
@@ -267,6 +268,7 @@ pub fn color_picker_ui(ctx: &Context, app: &mut TypingApp) {
         let desired_size: Option<Vec2>;
 
         ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
+        crate::ui::chrome::apply_control_palette(ui);
         let full = ui.max_rect();
         crate::ui::chrome::paint_bg(ui, full, OUTER_BG);
         let title_h = crate::ui::chrome::draw_title_bar(ui, full, &title, "color_picker");
@@ -362,6 +364,7 @@ fn font_combo(
         .selected_text(selected)
         .width(110.0)
         .show_ui(ui, |ui| {
+            crate::ui::chrome::apply_menu_palette(ui);
             for c in choices {
                 ui.selectable_value(key, c.key.to_owned(), c.label);
             }

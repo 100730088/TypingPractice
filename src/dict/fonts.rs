@@ -151,7 +151,6 @@ fn has_system_font(names: &[&str]) -> bool {
 /// 每个中文字体文件都有十几 MB，只加载真正在用的那几个；
 /// `need_ext` 只在文本里出现 U+FFFF 以上扩展区汉字时由调用方置位。
 pub fn install(ctx: &Context, cfg: &Config, need_ext: bool) {
-    let cards = &cfg.hint_cards;
     let roots_fallback = cfg.roots_fallback;
     let mut fd = FontDefinitions::default();
     fd.families.entry(FontFamily::Proportional).or_default();
@@ -256,33 +255,32 @@ pub fn install(ctx: &Context, cfg: &Config, need_ext: bool) {
     }
     *REGISTERED.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap() = registered;
 
-    // 每张提示卡片可以配自己的字根字体；同家族名只注册一次。
+    // 字根字体按需加载：只有当前生效且勾选“显示”的卡片、且开启了“显示字根”时，
+    // 才映射它的字根字体；没开字根提示时不占这份内存。
     let mut registered_families: Vec<String> = Vec::new();
-    for card in cards {
-        let family = card.font_family.trim();
-        if family.is_empty() || registered_families.iter().any(|f| f == family) {
-            continue;
+    if cfg.show_roots {
+        if let Some(card) = cfg.effective_hint_card() {
+            let family = card.font_family.trim();
+            if !family.is_empty() && !card.font_path.trim().is_empty() {
+                let path = resolve_path(&card.font_path);
+                if let Some(data) = mmap_font(&path) {
+                    let key = format!("roots:{family}");
+                    fd.font_data.insert(key.clone(), Arc::new(data));
+                    let mut chain = vec![key.clone()];
+                    if let Some(ui) = &ui_font_key {
+                        chain.push(ui.clone());
+                    }
+                    if roots_fallback {
+                        chain.extend(ext_keys.iter().cloned());
+                    }
+                    fd.families
+                        .insert(FontFamily::Name(Arc::from(key.as_str())), chain);
+                    registered_families.push(family.to_owned());
+                } else {
+                    eprintln!("[fonts] 字根字体读取失败: {}", path.display());
+                }
+            }
         }
-        if card.font_path.trim().is_empty() {
-            continue;
-        }
-        let path = resolve_path(&card.font_path);
-        let Some(data) = mmap_font(&path) else {
-            eprintln!("[fonts] 字根字体读取失败: {}", path.display());
-            continue;
-        };
-        let key = format!("roots:{family}");
-        fd.font_data.insert(key.clone(), Arc::new(data));
-        let mut chain = vec![key.clone()];
-        if let Some(ui) = &ui_font_key {
-            chain.push(ui.clone());
-        }
-        if roots_fallback {
-            chain.extend(ext_keys.iter().cloned());
-        }
-        fd.families
-            .insert(FontFamily::Name(Arc::from(key.as_str())), chain);
-        registered_families.push(family.to_owned());
     }
     if let Ok(mut list) = ROOT_FAMILIES.get_or_init(|| Mutex::new(Vec::new())).lock() {
         *list = registered_families;

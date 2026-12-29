@@ -212,6 +212,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
 
         let current_size = ui.max_rect().size();
         ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
+        crate::ui::chrome::apply_control_palette(ui);
         let full = ui.max_rect();
         crate::ui::chrome::paint_bg(ui, full, OUTER_BG);
         let title_h = crate::ui::chrome::draw_title_bar(ui, full, "提示设置", "hint_settings");
@@ -465,7 +466,10 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
                     if a.key != b.key || a.spelling_path != b.spelling_path {
                         dict_changed = true;
                     }
-                    if a.font_path != b.font_path || a.font_family != b.font_family {
+                    if a.show != b.show
+                        || a.font_path != b.font_path
+                        || a.font_family != b.font_family
+                    {
                         fonts_changed = true;
                     }
                 }

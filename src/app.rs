@@ -11,6 +11,7 @@ use crate::input::{Hotkey, KeyStats, KeyboardHook};
 use crate::model::{
     ConditionJoin, ConditionMetric, ElseAction, InputMode, Mode, Session, SessionMetrics, TextSource,
 };
+use crate::model::text::Segments;
 use crate::store::history::HistoryRecord;
 use crate::store::Config;
 use crate::ui::chrome::{TITLE_H, WINDOW_RADIUS};
@@ -19,7 +20,7 @@ use crate::ui::{push, settings, typing};
 /// 启动时的欢迎跟打文本（仿原软件"快捷键介绍"默认界面）。
 const WELCOME_TEXT: &str = "F1置顶 F2发文 F3重打 F4换段 F5乱序 F6成绩查询 F7显隐提示 F10开始/暂停 ESC最小化";
 
-/// 标题栏字/编码/字根/拼音统一字号。
+/// 标题栏字/编码/字根统一字号。
 const TITLE_HINT_FONT_SIZE: f32 = 13.0;
 
 /// 发文方式：分段练习（按每段字数切分）或练习全文（整篇一段）。
@@ -40,16 +41,23 @@ pub struct PushState {
     pub text: String,
     pub chars_per_segment: usize,
     pub shuffle: bool,
+    /// NFKC 开关：选中后统一换行/Tab/去 BOM 并做 NFKC 兼容字符折叠。
+    pub nfkc: bool,
     /// 发文前空格处理方式（索引到 push::SPACE_MODES）。
     pub space_mode: usize,
-    /// 发文前字母数字全半角转换方式（索引到 push::CHAR_MODES）。
-    pub char_mode: usize,
+    /// 换行处理方式（索引到 push::NEWLINE_MODES）。
+    pub newline_mode: usize,
+    /// 发文前英文全半角转换方式（索引到 push::LETTER_MODES）。
+    pub letter_mode: usize,
+    /// 发文前数字全半角转换方式（索引到 push::DIGIT_MODES）。
+    pub digit_mode: usize,
     /// 是否在编辑区实时预览上述处理结果（不修改原文）。
     pub preview: bool,
     /// 是否记录成绩到 history.jsonl。
     pub record_history: bool,
     pub mode: Mode,
-    pub scheme: WubiScheme,
+    /// 发文窗口选中的提示设置方案（HintCardCfg.key）。
+    pub scheme: String,
     /// 符号替换方式（索引到 push::SYMBOL_MODES）。
     pub symbol_mode: usize,
     /// 换段方式为“条件换段”：开启时打完一段按右侧条件处理。
@@ -67,12 +75,27 @@ pub struct PushState {
     pub list_filter: String,
     /// 右侧内容区搜索框内容（高亮匹配项）。
     pub content_filter: String,
-    /// 正文高亮匹配缓存：(源文本, 查询词, 匹配区间)，二者不变时复用，
-    /// 避免每次重新排版都对全文做大小写折叠。
-    pub match_cache: std::cell::RefCell<(String, String, Vec<(usize, usize)>)>,
+    /// 原文修订号：正文发生任何变化时自增，供预览与匹配缓存失效。
+    pub text_rev: u64,
+    /// 预览文本修订号：preview_text 重新生成或清空时自增。
+    pub preview_rev: u64,
+    /// 原文搜索高亮缓存（不保存原文副本）。
+    pub match_cache: std::cell::RefCell<push::RawMatchCache>,
+    /// 预览搜索高亮缓存（按 preview_rev + 查询词）。
+    pub preview_match_cache: std::cell::RefCell<push::PreviewMatchCache>,
+    /// 预览区虚拟行缓存（按 preview_rev + 宽度 + 字体）。
+    pub preview_rows: std::cell::RefCell<push::PreviewRowCache>,
+    /// 原文编辑框 TextEdit 的 Galley 缓存（按 text_rev + 宽度 + 布局参数）。
+    pub editor_galley_cache: std::cell::RefCell<typing::GalleyCache>,
+    /// 预览结果缓存：(原文修订号, 格式选项)，未变化时复用 preview_text。
+    preview_key: Option<(u64, crate::ui::push::FormatOptions)>,
+    /// 预览转换后的文本。
+    pub preview_text: String,
     /// 列表文本宽度缓存：(文章数量, 过滤词, 全部文件名最长宽度, 过滤后最长宽度)。
     /// 每帧重排全部文件名开销大，只在文章列表或过滤词变化时重算。
     list_width_cache: std::cell::RefCell<(usize, String, f32, f32)>,
+    /// 原文非空白字数缓存：(原文修订号, 字数)。
+    stats_count_cache: std::cell::Cell<(u64, usize)>,
     /// 点击“分段练习/练习全文”后置位，由 app 消费生成会话。
     pub start_requested: Option<StartKind>,
 }
@@ -85,12 +108,18 @@ impl PushState {
             text: String::new(),
             chars_per_segment: cfg.chars_per_segment,
             shuffle: cfg.shuffle,
+            nfkc: cfg.nfkc,
             space_mode: cfg.space_mode,
-            char_mode: cfg.char_mode,
-            preview: false,
+            newline_mode: cfg.newline_mode,
+            letter_mode: cfg.letter_mode,
+            digit_mode: cfg.digit_mode,
+            preview: true,
             record_history: cfg.record_history,
             mode: cfg.mode,
-            scheme: cfg.scheme,
+            scheme: cfg
+                .effective_hint_card()
+                .map(|c| c.key.clone())
+                .unwrap_or_default(),
             symbol_mode: cfg.symbol_mode,
             auto_rule_enabled: cfg.auto_rule_enabled,
             auto_advance: cfg.auto_advance,
@@ -102,8 +131,16 @@ impl PushState {
             else_action: cfg.else_action,
             list_filter: String::new(),
             content_filter: String::new(),
-            match_cache: std::cell::RefCell::new((String::new(), String::new(), Vec::new())),
+            text_rev: 1,
+            preview_rev: 1,
+            match_cache: std::cell::RefCell::new(push::RawMatchCache::default()),
+            preview_match_cache: std::cell::RefCell::new(push::PreviewMatchCache::default()),
+            preview_rows: std::cell::RefCell::new(push::PreviewRowCache::default()),
+            editor_galley_cache: std::cell::RefCell::new(typing::GalleyCache::default()),
+            preview_key: None,
+            preview_text: String::new(),
             list_width_cache: std::cell::RefCell::new((usize::MAX, String::new(), 0.0, 0.0)),
+            stats_count_cache: std::cell::Cell::new((u64::MAX, 0)),
             start_requested: None,
         };
         state.load_clipboard();
@@ -114,6 +151,54 @@ impl PushState {
     pub fn load_clipboard(&mut self) {
         self.selected = 0;
         self.text = crate::model::text::read_clipboard_text().unwrap_or_default();
+        self.text_rev = self.text_rev.wrapping_add(1);
+    }
+
+    /// 原文或格式选项变化时才重新生成预览文本。
+    pub fn refresh_preview(&mut self) {
+        let opts = crate::ui::push::FormatOptions::from_push(self);
+        let stale = match &self.preview_key {
+            Some((rev, cached_opts)) => *rev != self.text_rev || *cached_opts != opts,
+            None => true,
+        };
+        if stale {
+            self.preview_text = crate::ui::push::transform_text(&self.text, &opts);
+            self.preview_key = Some((self.text_rev, opts));
+            self.preview_rev = self.preview_rev.wrapping_add(1).max(1);
+        }
+    }
+
+    /// 开始练习后释放预览相关的派生内存（原文保留，便于再次打开发文修改）。
+    pub fn clear_preview_caches(&mut self) {
+        self.preview_key = None;
+        self.preview_text = String::new();
+        self.preview_text.shrink_to_fit();
+        self.preview_rev = self.preview_rev.wrapping_add(1).max(1);
+        *self.preview_match_cache.borrow_mut() = push::PreviewMatchCache::default();
+        *self.preview_rows.borrow_mut() = push::PreviewRowCache::default();
+        *self.match_cache.borrow_mut() = push::RawMatchCache::default();
+        *self.editor_galley_cache.borrow_mut() = typing::GalleyCache::default();
+    }
+
+    /// 预览文本恰好对应当前原文与格式选项时取走复用，避免开始练习时再转换一遍。
+    pub fn take_fresh_preview(&mut self, opts: crate::ui::push::FormatOptions) -> Option<String> {
+        if self.preview_key != Some((self.text_rev, opts)) {
+            return None;
+        }
+        self.preview_key = None;
+        self.preview_rev = self.preview_rev.wrapping_add(1).max(1);
+        Some(std::mem::take(&mut self.preview_text))
+    }
+
+    /// 原文非空白字数（按原文修订号缓存，避免每帧扫描全文）。
+    pub fn non_whitespace_count(&self) -> usize {
+        let cached = self.stats_count_cache.get();
+        if cached.0 == self.text_rev {
+            return cached.1;
+        }
+        let count = self.text.chars().filter(|c| !c.is_whitespace()).count();
+        self.stats_count_cache.set((self.text_rev, count));
+        count
     }
 
     /// 载入指定列表项（0=剪切板，i>=1 为 articles[i-1]）。
@@ -124,6 +209,7 @@ impl PushState {
             self.selected = index;
             // 正文选中时才读盘，并直接交给编辑区（不再另外保留一份副本）。
             self.text = t.take_content().unwrap_or_default();
+            self.text_rev = self.text_rev.wrapping_add(1);
         }
     }
 
@@ -154,6 +240,10 @@ impl PushState {
     /// 重新扫描文章目录；剪切板重新读取，同名文章保留当前选中与编辑内容。
     pub fn reload_texts(&mut self) {
         let fresh = crate::model::text::load_texts();
+        // 每次打开发文窗口恢复默认“预览”状态。
+        self.preview = true;
+        // 文章列表可能被重命名/替换，清空宽度缓存。
+        *self.list_width_cache.borrow_mut() = (usize::MAX, String::new(), 0.0, 0.0);
         let prev_name = if self.selected > 0 {
             self.articles.get(self.selected - 1).map(|t| t.name.clone())
         } else {
@@ -228,8 +318,8 @@ pub struct TypingApp {
     /// 当前段的五笔理论码长均值。换段 / 码表加载完成时算一次，
     /// 避免每帧把整段文字重新查一遍码表。
     pub theory_code_length: f64,
-    /// 当前发文的所有段。
-    pub segments: Vec<String>,
+    /// 当前发文的所有段（共享同一份底层文本）。
+    pub segments: Segments,
     /// 当前段索引（0-based）。
     pub segment_index: usize,
     /// 当前练习的文章文件名（用于成绩记录）。
@@ -262,6 +352,10 @@ pub struct TypingApp {
     pub compare_key_rows: i32,
     /// 输入发生变化后，下一帧自动把当前字所在行滚回可见区。
     pub compare_follow_pending: bool,
+    /// 对照区 / 覆盖区虚拟行布局缓存（只保存每行字符区间，不保留整个 Galley）。
+    pub row_cache: std::cell::RefCell<typing::RowLayoutCache>,
+    /// 输入区 TextEdit 的 Galley 缓存（按 input_rev + 宽度 + 布局参数）。
+    pub input_galley_cache: std::cell::RefCell<typing::GalleyCache>,
     /// 输入区 ScrollArea 当前滚动偏移（像素）。
     pub input_scroll_y: f32,
     /// 输入区一次性滚动目标（重置 / 行对齐）。
@@ -291,6 +385,8 @@ pub struct TypingApp {
     pub fonts_applied: (String, String),
     /// 是否已加载扩展区兜底字体（只有文本含 U+FFFF 以上汉字时才需要）。
     pub ext_font_applied: bool,
+    /// 已应用的字根字体需求签名：(显示字根, 生效卡片 key, 字体路径, 字体家族, 回退开关)。
+    pub roots_applied: (bool, String, String, String, bool),
     /// 界面设置变更后，下一帧按配置调整主窗口尺寸。
     pub resize_pending: bool,
     /// 启动后继续纠正窗口尺寸的剩余帧数（首帧会被上次保存的窗口尺寸覆盖）。
@@ -358,8 +454,12 @@ pub struct TypingApp {
 impl TypingApp {
     pub fn new(cc: &eframe::CreationContext<'_>, resume_last: bool) -> Self {
         let mut cfg = Config::load();
-        // 标题栏提示编码与发文窗口选择的方案保持一致。
-        cfg.hint_card = cfg.scheme.key().to_owned();
+        // 旧版只认三套内置方案，提示卡片选中项按 scheme 迁移；自定义卡片沿用 hint_card。
+        if WubiScheme::from_key(&cfg.hint_card).is_some() {
+            cfg.hint_card = cfg.scheme.key().to_owned();
+        } else if !cfg.hint_cards.iter().any(|c| c.key == cfg.hint_card) {
+            cfg.hint_card = cfg.scheme.key().to_owned();
+        }
         // 浅色主题（仿原软件护眼风格）。
         let mut visuals = eframe::egui::Visuals::light();
         // 下拉菜单 / 弹出菜单（含标题栏右键菜单）背景色。
@@ -392,12 +492,12 @@ impl TypingApp {
 
         // 启动即进入跟打界面：内置一段"快捷键介绍"欢迎文本（仿原软件默认界面）。
         let welcome = WELCOME_TEXT;
-        let segments = vec![welcome.to_owned()];
+        let segments = Segments::single(welcome.to_owned());
         // 自由模式没有示例文本，启动时目标留空。
         let start_target = if cfg.mode == Mode::Free {
-            String::new()
+            ""
         } else {
-            welcome.to_owned()
+            welcome
         };
         let session = Session::new(start_target, cfg.mode, 1, 1);
         let always_on_top = cfg.always_on_top;
@@ -435,6 +535,8 @@ impl TypingApp {
             compare_scroll_target: Some(0.0),
             compare_key_rows: 0,
             compare_follow_pending: false,
+            row_cache: std::cell::RefCell::new(typing::RowLayoutCache::default()),
+            input_galley_cache: std::cell::RefCell::new(typing::GalleyCache::default()),
             input_scroll_y: 0.0,
             input_scroll_target: Some(0.0),
             input_cursor: None,
@@ -449,6 +551,7 @@ impl TypingApp {
             hint_applied_fallback,
             fonts_applied: (String::new(), String::new()),
             ext_font_applied: false,
+            roots_applied: (false, String::new(), String::new(), String::new(), false),
             resize_pending: true,
             startup_resize: 12,
             always_on_top,
@@ -496,7 +599,7 @@ impl TypingApp {
         let has_ext = |s: &str| s.chars().any(|c| (c as u32) > 0xFFFF);
         has_ext(&self.push.text)
             || has_ext(&self.typing_input)
-            || self.segments.iter().any(|s| has_ext(s))
+            || self.segments.contains_ext_char()
             || self
                 .push
                 .articles
@@ -509,21 +612,38 @@ impl TypingApp {
                 .is_some_and(|s| s.target.iter().any(|c| (*c as u32) > 0xFFFF))
     }
 
+    fn roots_signature(&self) -> (bool, String, String, String, bool) {
+        let (key, path, family) = match self.cfg.effective_hint_card() {
+            Some(c) => (c.key.clone(), c.font_path.clone(), c.font_family.clone()),
+            None => (String::new(), String::new(), String::new()),
+        };
+        (
+            self.cfg.show_roots,
+            key,
+            path,
+            family,
+            self.cfg.roots_fallback,
+        )
+    }
+
     /// 按当前配置与文本重新注册字体（字体选择变化 / 需要扩展区兜底时调用）。
     pub fn reinstall_fonts(&mut self, ctx: &Context) {
         let need_ext = self.needs_ext_font();
         crate::dict::fonts::install(ctx, &self.cfg, need_ext);
         self.fonts_applied = (self.cfg.compare_font.clone(), self.cfg.input_font.clone());
         self.ext_font_applied = need_ext;
+        self.roots_applied = self.roots_signature();
     }
 
-    /// 字体选择或文本用字变化后才重装字体，避免每次设置变动都重读十几 MB 字库。
+    /// 字体选择、用字或字根字体需求变化后才重装字体，避免每次设置变动都重读十几 MB 字库。
     pub fn sync_fonts(&mut self, ctx: &Context) {
         let changed = self.cfg.compare_font != self.fonts_applied.0
             || self.cfg.input_font != self.fonts_applied.1
-            || self.needs_ext_font() != self.ext_font_applied;
+            || self.needs_ext_font() != self.ext_font_applied
+            || self.roots_signature() != self.roots_applied;
         if changed {
             self.reinstall_fonts(ctx);
+            ctx.request_repaint();
         }
     }
 
@@ -545,7 +665,10 @@ impl TypingApp {
             .filter(|c| c.show)
             .map(|c| (c.key.clone(), c.name.clone()))
             .collect();
-        egui::Popup::context_menu(&drag).show(|ui| self.hint_menu_with(ui, hint_options));
+        egui::Popup::context_menu(&drag).show(|ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
+            self.hint_menu_with(ui, hint_options);
+        });
 
         // —— 左：菜单按钮（三横线）+ 下拉菜单 ——
         let menu_rect = egui::Rect::from_center_size(
@@ -554,7 +677,11 @@ impl TypingApp {
         );
         let menu_resp = ui.interact(menu_rect, egui::Id::unique("title_menu"), Sense::click());
         if menu_resp.hovered() {
-            painter.rect_filled(menu_rect, CornerRadius::same(4), egui::Color32::from_gray(225));
+            painter.rect_filled(
+                menu_rect,
+                CornerRadius::same(4),
+                crate::ui::chrome::BUTTON_HOVER,
+            );
         }
         let mc = menu_rect.center();
         for dy in [-4.0, 0.0, 4.0] {
@@ -565,7 +692,10 @@ impl TypingApp {
         }
         menu_resp.clone().on_hover_text("菜单");
 
-        egui::Popup::menu(&menu_resp).show(|ui| self.main_menu(ui));
+        egui::Popup::menu(&menu_resp).show(|ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
+            self.main_menu(ui);
+        });
 
         // —— 右：置顶 / 最小化 / 关闭按钮 ——
         let pin_rect = geo.extra.expect("主窗口标题栏有三个按钮");
@@ -641,6 +771,7 @@ impl TypingApp {
     pub fn main_menu(&mut self, ui: &mut Ui) {
         // 主窗口按内容自适应尺寸，可能比菜单还矮；超出窗口的部分会被系统窗口裁掉，
         // 因此按视口可用高度限高，窗口矮时菜单内部滚动。
+        crate::ui::chrome::apply_flat_menu_palette(ui);
         crate::ui::typing::apply_menu_scrollbar_colors(ui);
         egui::ScrollArea::vertical()
             .max_height(crate::ui::chrome::popup_max_height(ui))
@@ -670,6 +801,7 @@ impl TypingApp {
         ui.separator();
         let cur_mode = self.push.mode.label();
         ui.menu_button(format!("模式：{cur_mode}"), |ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
             for mode in Mode::ALL {
                 let selected = self.push.mode == mode;
                 let btn = egui::Button::new(mode.label()).selected(selected);
@@ -683,6 +815,7 @@ impl TypingApp {
                     if mode == Mode::Free {
                         self.begin_segment();
                     }
+                    self.write_progress();
                     // 模式切换会影响示例框显隐，窗口高度随之调整。
                     self.resize_pending = true;
                     ui.close();
@@ -692,6 +825,7 @@ impl TypingApp {
         ui.separator();
         let cur_input_mode = self.cfg.input_mode.label();
         ui.menu_button(format!("输入模式：{cur_input_mode}"), |ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
             for mode in InputMode::ALL {
                 let selected = self.cfg.input_mode == mode;
                 let btn = egui::Button::new(mode.label()).selected(selected);
@@ -707,6 +841,7 @@ impl TypingApp {
             }
         });
         ui.menu_button("设置", |ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
             if ui.button("界面设置").clicked() {
                 self.show_settings = true;
                 ui.close();
@@ -739,6 +874,7 @@ impl TypingApp {
     /// 标题栏右键菜单：文字 / 编码 / 字根开关 + 编码方案切换。
     fn hint_menu_with(&mut self, ui: &mut Ui, hint_options: Vec<(String, String)>) {
         // 同主菜单：窗口矮时限高滚动，避免菜单被窗口边缘裁掉。
+        crate::ui::chrome::apply_flat_menu_palette(ui);
         crate::ui::typing::apply_menu_scrollbar_colors(ui);
         egui::ScrollArea::vertical()
             .max_height(crate::ui::chrome::popup_max_height(ui))
@@ -793,6 +929,7 @@ impl TypingApp {
         ui.separator();
         let mut scheme_changed = false;
         ui.menu_button(format!("编码：{cur_hint_name}"), |ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
             if hint_options.is_empty() {
                 ui.label("（没有显示的码表）");
             }
@@ -801,11 +938,11 @@ impl TypingApp {
                 let label = if name.trim().is_empty() { key.as_str() } else { name.as_str() };
                 if ui.add(egui::Button::new(label).selected(selected)).clicked() {
                     cfg.hint_card = key.clone();
-                    if let Some(scheme) = WubiScheme::ALL.iter().find(|s| s.key() == key) {
-                        cfg.scheme = *scheme;
-                        *push_scheme = *scheme;
-                        scheme_changed = true;
+                    *push_scheme = key.clone();
+                    if let Some(scheme) = WubiScheme::from_key(key) {
+                        cfg.scheme = scheme;
                     }
+                    scheme_changed = true;
                     ui.close();
                 }
             }
@@ -1044,16 +1181,23 @@ impl TypingApp {
     /// 重新计算当前段的理论码长（码表尚未加载完成时保持 0）。
     /// 只在换段 / 码表加载完成 / 编码方案变化时调用，渲染路径直接读缓存值。
     fn refresh_theory(&mut self) {
-        let target: String = self
-            .session
-            .as_ref()
-            .map(|s| s.target.iter().collect())
-            .unwrap_or_default();
-        self.theory_code_length = self
-            .dict
-            .as_ref()
-            .map(|d| d.theoretical_code_length(self.push.scheme, &target))
-            .unwrap_or(0.0);
+        self.theory_code_length = match (self.session.as_ref(), self.dict.as_ref()) {
+            (Some(s), Some(d)) => d.theoretical_code_length(
+                &self.push.scheme,
+                s.target.iter().copied(),
+            ),
+            _ => 0.0,
+        };
+    }
+
+    /// 当前发文方案在成绩/进度里显示的名称（提示设置里的方案名）。
+    fn current_scheme_name(&self) -> String {
+        self.cfg
+            .hint_cards
+            .iter()
+            .find(|c| c.key == self.push.scheme)
+            .map(|c| c.display_name().to_owned())
+            .unwrap_or_else(|| self.push.scheme.clone())
     }
 
     /// 每帧检查后台数据到达。
@@ -1072,26 +1216,33 @@ impl TypingApp {
 
     /// 启动发文：按当前设置生成段落列表，进入打字界面。成功返回 true。
     fn start_session(&mut self, kind: StartKind) -> bool {
-        let mut normalized = push::transform_text(
-            &self.push.text,
-            self.push.space_mode,
-            self.push.symbol_mode,
-            self.push.char_mode,
-        );
+        let opts = push::FormatOptions::from_push(&self.push);
+        let mut normalized = self
+            .push
+            .take_fresh_preview(opts)
+            .unwrap_or_else(|| push::transform_text(&self.push.text, &opts));
         if self.push.shuffle {
             let mut chars: Vec<char> = normalized.chars().collect();
             crate::model::text::shuffle(&mut chars);
             normalized = chars.into_iter().collect();
         }
-        if normalized.trim().is_empty() {
+        // 去掉首尾空白：原地截断，避免再复制一份整段文本。
+        let leading = normalized.len() - normalized.trim_start().len();
+        let end = normalized.trim_end().len();
+        if leading > 0 || end < normalized.len() {
+            normalized.truncate(end);
+            if leading > 0 {
+                normalized.drain(..leading);
+            }
+        }
+        if normalized.is_empty() {
             return false;
         }
         let segments = match kind {
-            StartKind::Full => vec![normalized.trim().to_owned()],
-            StartKind::Segments => crate::model::text::split_segments(
-                &normalized,
-                self.push.chars_per_segment,
-            ),
+            StartKind::Full => Segments::single(normalized),
+            StartKind::Segments => {
+                Segments::from_text(normalized, self.push.chars_per_segment)
+            }
         };
         if segments.is_empty() {
             return false;
@@ -1100,11 +1251,16 @@ impl TypingApp {
         // 同步配置。
         self.cfg.chars_per_segment = self.push.chars_per_segment;
         self.cfg.shuffle = self.push.shuffle;
+        self.cfg.nfkc = self.push.nfkc;
         self.cfg.space_mode = self.push.space_mode;
-        self.cfg.char_mode = self.push.char_mode;
+        self.cfg.newline_mode = self.push.newline_mode;
+        self.cfg.letter_mode = self.push.letter_mode;
+        self.cfg.digit_mode = self.push.digit_mode;
         self.cfg.record_history = self.push.record_history;
         self.cfg.mode = self.push.mode;
-        self.cfg.scheme = self.push.scheme;
+        if let Some(scheme) = WubiScheme::from_key(&self.push.scheme) {
+            self.cfg.scheme = scheme;
+        }
         self.cfg.auto_rule_enabled = self.push.auto_rule_enabled;
         self.cfg.auto_advance = self.push.auto_advance;
         self.cfg.cond_metric1 = self.push.cond_metric1;
@@ -1114,7 +1270,7 @@ impl TypingApp {
         self.cfg.cond_value2 = self.push.cond_value2;
         self.cfg.else_action = self.push.else_action;
         self.cfg.symbol_mode = self.push.symbol_mode;
-        self.cfg.hint_card = self.push.scheme.key().to_owned();
+        self.cfg.hint_card = self.push.scheme.clone();
         // 应用后立即写入配置，下次默认使用最后一次的设置。
         self.cfg.save();
 
@@ -1125,6 +1281,11 @@ impl TypingApp {
         self.records.clear();
         self.keys.reset();
         self.begin_segment();
+        // 开始新会话立即落盘：进度文件同步为新文章的全部分段与当前段，
+        // 避免中途异常退出时仍残留上一次练习的进度。
+        self.write_progress();
+        // 开始练习后释放预览派生文本与匹配缓存；原文保留供再次打开发文编辑。
+        self.push.clear_preview_caches();
         self.show_push = false;
         self.focus_request = true;
         self.resize_pending = true;
@@ -1142,15 +1303,17 @@ impl TypingApp {
         // 模式与编码方案跟上次保持一致（标题栏提示、成绩记录都依赖它们）。
         self.push.mode = p.mode;
         self.cfg.mode = p.mode;
-        self.push.scheme = p.scheme;
-        self.cfg.scheme = p.scheme;
+        self.push.scheme = p.scheme.clone();
+        if let Some(scheme) = WubiScheme::from_key(&p.scheme) {
+            self.cfg.scheme = scheme;
+        }
         // 标题栏提示跟随恢复的方案，码表也据此换到对应的一套。
-        self.cfg.hint_card = self.push.scheme.key().to_owned();
+        self.cfg.hint_card = self.push.scheme.clone();
         // 发文列表选中项：让状态栏标题与文章名保持上次的样子。
         if p.selected <= self.push.articles.len() {
             self.push.select_item(p.selected);
         }
-        self.segments = p.segments;
+        self.segments = Segments::from_strings(p.segments);
         self.segment_index = p.segment_index.min(self.segments.len() - 1);
         self.current_file = if p.file.is_empty() {
             self.push.current_file_name()
@@ -1160,9 +1323,9 @@ impl TypingApp {
         self.records.clear();
         self.begin_segment();
         // 接着上次的位置：恢复已上屏文本、已用时长与按键统计。
-        self.typing_input = p.input.clone();
+        self.typing_input = p.input;
         if let Some(s) = self.session.as_mut() {
-            s.feed(p.input.clone());
+            s.feed(&self.typing_input);
             s.restore_elapsed(std::time::Duration::from_secs_f64(p.seconds.max(0.0)));
         }
         self.keys.total = p.key_total;
@@ -1184,13 +1347,13 @@ impl TypingApp {
             return;
         };
         crate::store::progress::Progress {
-            segments: self.segments.clone(),
+            segments: self.segments.to_strings(),
             segment_index: self.segment_index,
             input: self.typing_input.clone(),
             selected: self.push.selected,
             file: self.current_file.clone(),
             mode: session.mode,
-            scheme: self.push.scheme,
+            scheme: self.push.scheme.clone(),
             seconds: session.elapsed().as_secs_f64(),
             key_total: self.keys.total,
             key_backspace: self.keys.backspace,
@@ -1223,19 +1386,17 @@ impl TypingApp {
     fn begin_segment(&mut self) {
         // 自由模式没有示例文本：目标留空，只统计已打的字数与速度。
         let target = if self.push.mode == Mode::Free {
-            String::new()
+            ""
         } else {
-            self.segments
-                .get(self.segment_index)
-                .cloned()
-                .unwrap_or_default()
+            self.segments.get(self.segment_index).unwrap_or("")
         };
-        self.session = Some(Session::new(
+        let session = Session::new(
             target,
             self.push.mode,
             self.segment_index + 1,
             self.segments.len(),
-        ));
+        );
+        self.session = Some(session);
         self.typing_input.clear();
         self.keys.reset();
         self.focus_request = true;
@@ -1269,7 +1430,7 @@ impl TypingApp {
         if self.push.record_history {
             if let Err(e) = crate::store::history::append_record(
                 &time,
-                self.push.scheme,
+                &self.current_scheme_name(),
                 &self.current_file,
                 session.segment,
                 &metrics,
@@ -1313,11 +1474,7 @@ impl TypingApp {
         if self.push.auto_rule_enabled {
             match self.push.else_action {
                 ElseAction::Shuffle => {
-                    if let Some(seg) = self.segments.get_mut(self.segment_index) {
-                        let mut chars: Vec<char> = seg.chars().collect();
-                        crate::model::text::shuffle(&mut chars);
-                        *seg = chars.into_iter().collect();
-                    }
+                    self.segments.shuffle_segment(self.segment_index);
                     self.begin_segment();
                     self.write_progress();
                     return;
@@ -1346,11 +1503,13 @@ impl TypingApp {
         }
         self.segment_index = (self.segment_index + 1) % self.segments.len();
         self.begin_segment();
+        self.write_progress();
     }
 
     /// 重打当前段。
     pub fn retry_segment(&mut self) {
         self.begin_segment();
+        self.write_progress();
     }
 
     /// 状态图标双击“结束”：本段有输入时记入成绩，然后停表并清空输入区（不换段）。
@@ -1365,7 +1524,7 @@ impl TypingApp {
             if self.push.record_history {
                 if let Err(e) = crate::store::history::append_record(
                     &time,
-                    self.push.scheme,
+                    &self.current_scheme_name(),
                     &self.current_file,
                     session.segment,
                     &metrics,
@@ -1384,7 +1543,7 @@ impl TypingApp {
         // 停表（冻结计时）并清空输入区，目标文本保留，可再单击开始重打。
         if let Some(s) = self.session.as_mut() {
             s.stop();
-            s.feed(String::new());
+            s.feed("");
         }
         self.typing_input.clear();
         self.keys.reset();
@@ -1426,6 +1585,7 @@ impl TypingApp {
         }
         self.segment_index = index.min(self.segments.len() - 1);
         self.begin_segment();
+        self.write_progress();
     }
 
     /// 设置 / 提示设置 / 成绩查询任一窗口处于打开状态。
@@ -1499,13 +1659,13 @@ impl TypingApp {
 
     /// 本轮各段成绩换算成成绩查询用的记录。
     pub(crate) fn session_history_records(&self) -> Vec<HistoryRecord> {
-        let scheme = self.push.scheme;
+        let scheme = self.current_scheme_name();
         self.records
             .iter()
             .map(|r| {
                 crate::store::history::to_record(
                     &r.time,
-                    scheme,
+                    &scheme,
                     &self.current_file,
                     r.segment,
                     &r.metrics,
@@ -1535,12 +1695,9 @@ impl TypingApp {
         if self.segments.is_empty() || self.session.is_none() {
             return;
         }
-        if let Some(seg) = self.segments.get_mut(self.segment_index) {
-            let mut chars: Vec<char> = seg.chars().collect();
-            crate::model::text::shuffle(&mut chars);
-            *seg = chars.into_iter().collect();
-        }
+        self.segments.shuffle_segment(self.segment_index);
         self.begin_segment();
+        self.write_progress();
     }
 
     /// 执行一个热键动作（egui 与 Raw Input 两条入口共用）。
@@ -1793,6 +1950,7 @@ impl eframe::App for TypingApp {
         }
 
         // ④ 铺满窗口背景（无边框窗口默认深色，需自己刷成主背景色；圆角外透明）。
+        crate::ui::chrome::apply_control_palette(ui);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::same(WINDOW_RADIUS), typing::BOX_BG);
 
@@ -1846,6 +2004,9 @@ impl eframe::App for TypingApp {
         if self.show_cleanup {
             crate::ui::history::cleanup_ui(&ctx, self);
         }
+
+        // 每帧核对字体需求（含标题栏提示开关 / 方案切换 / 字根显示开关），变化时才重装。
+        self.sync_fonts(&ctx);
 
         // 成绩查询窗口（独立视口，读取 exe 同级 history.jsonl）。
         if self.show_history {
@@ -1972,7 +2133,11 @@ pub(crate) fn menu_segment(ui: &mut Ui, labels: [&str; 2], active: usize) -> Opt
         Sense::hover(),
     );
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, CornerRadius::same((total_h * 0.5) as u8), egui::Color32::from_gray(226));
+    painter.rect_filled(
+        rect,
+        CornerRadius::same((total_h * 0.5) as u8),
+        crate::ui::chrome::CAPSULE_TRACK,
+    );
     let seg_radius = CornerRadius::same((seg_h * 0.5) as u8);
     let mut clicked = None;
     let mut x = rect.left() + pad;
@@ -1985,7 +2150,7 @@ pub(crate) fn menu_segment(ui: &mut Ui, labels: [&str; 2], active: usize) -> Opt
         if i == active {
             painter.rect_filled(seg, seg_radius, crate::ui::chrome::ACCENT);
         } else if resp.hovered() {
-            painter.rect_filled(seg, seg_radius, egui::Color32::from_gray(238));
+            painter.rect_filled(seg, seg_radius, crate::ui::chrome::CAPSULE_HOVER);
         }
         let color = if i == active {
             egui::Color32::WHITE

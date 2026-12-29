@@ -1,6 +1,7 @@
 //! 文本源：扫描 文章/ 目录、按字数分段、乱序。
 
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -204,35 +205,142 @@ pub fn read_clipboard_text() -> Option<String> {
     None
 }
 
-/// 清洗文本：保留换行（输入区需要回车换行），去掉 CR 并把 Tab 换成空格。
+/// 发文窗口“NFKC”开关的处理：把各种换行统一成 `\n`，去掉 CR/BOM，Tab 换成空格，
+/// 再做 NFKC：兼容/变体字符折叠成基准字符（`､`→`、`、`｡`→`。`、全角字母数字→半角等）。
+/// 可重复调用（幂等）。
 pub fn normalize(content: &str) -> String {
-    content
-        .chars()
-        .filter_map(|c| match c {
-            '\r' => None,
-            '\t' => Some(' '),
-            _ => Some(c),
-        })
-        .collect()
+    use unicode_normalization::UnicodeNormalization;
+
+    let mut unified = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // CRLF 是单个换行，其余的 CR / Unicode 分隔符统一成 LF。
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    unified.push('\n');
+                }
+            }
+            '\n' | '\u{2028}' | '\u{2029}' | '\u{0085}' | '\u{000B}' | '\u{000C}' => unified.push('\n'),
+            '\t' => unified.push(' '),
+            '\u{FEFF}' => {}
+            _ => unified.push(c),
+        }
+    }
+    unified.nfkc().collect()
+}
+
+/// 按每段字数切分并返回各段在原文中的字节区间（不复制字符）。
+/// 入参应已经过 [`normalize`] 与发文转换（这里不再 normalize，
+/// 否则 NFKC 会把“转中文”生成的全角标点又压回半角）。
+/// 若换行符正好落在切分点之后，会把它归到上一段末尾，
+/// 避免下一段以一个看不见的空格开头（打错的字会显示在空白格里）。
+pub fn split_segment_ranges(content: &str, chars_per_segment: usize) -> Vec<Range<usize>> {
+    let n = chars_per_segment.max(1);
+    let mut bounds: Vec<usize> = Vec::new();
+    for (char_idx, (byte_idx, _)) in content.char_indices().enumerate() {
+        if char_idx % n == 0 {
+            bounds.push(byte_idx);
+        }
+    }
+    if bounds.is_empty() {
+        return Vec::new();
+    }
+    bounds.push(content.len());
+    let chunk_count = bounds.len() - 1;
+    for i in 1..chunk_count {
+        while bounds[i] < bounds[i + 1] && content.as_bytes()[bounds[i]] == b'\n' {
+            bounds[i] += 1;
+        }
+    }
+    bounds.windows(2).map(|w| w[0]..w[1]).collect()
 }
 
 /// 按每段字数切分。返回的字符串每个都是"一段"。
+/// 入参应已经过 [`normalize`] 与发文转换（这里不再 normalize，
+/// 否则 NFKC 会把“转中文”生成的全角标点又压回半角）。
 /// 若换行符正好落在切分点之后，会把它归到上一段末尾，
 /// 避免下一段以一个看不见的空格开头（打错的字会显示在空白格里）。
+#[cfg(test)]
 pub fn split_segments(content: &str, chars_per_segment: usize) -> Vec<String> {
-    let chars: Vec<char> = normalize(content).chars().collect();
-    let n = chars_per_segment.clamp(1, chars.len().max(1));
-    let mut chunks: Vec<Vec<char>> = chars.chunks(n).map(|c| c.to_vec()).collect();
-    for i in 1..chunks.len() {
-        while chunks[i].first() == Some(&'\n') {
-            let nl = chunks[i].remove(0);
-            chunks[i - 1].push(nl);
+    split_segment_ranges(content, chars_per_segment)
+        .into_iter()
+        .map(|r| content[r].to_owned())
+        .collect()
+}
+
+/// 一次练习的全部分段：所有段共用一份底层字符串，只保存各段字节区间。
+/// 避免分段列表、当前目标各保留一份完整字符串副本。
+#[derive(Debug, Clone, Default)]
+pub struct Segments {
+    text: String,
+    ranges: Vec<Range<usize>>,
+}
+
+impl Segments {
+    /// 整篇作为一段。
+    pub fn single(text: String) -> Self {
+        let len = text.len();
+        Self {
+            text,
+            ranges: vec![0..len],
         }
     }
-    chunks
-        .into_iter()
-        .map(|c| c.into_iter().collect())
-        .collect()
+
+    /// 按每段字数切成多段，共用底层字符串。
+    pub fn from_text(text: String, chars_per_segment: usize) -> Self {
+        let ranges = split_segment_ranges(&text, chars_per_segment);
+        Self { text, ranges }
+    }
+
+    /// 从进度文件里的分段字符串合并成一份底层存储。
+    pub fn from_strings(segments: Vec<String>) -> Self {
+        let total: usize = segments.iter().map(String::len).sum();
+        let mut text = String::with_capacity(total);
+        let mut ranges = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let start = text.len();
+            text.push_str(&seg);
+            ranges.push(start..text.len());
+        }
+        Self { text, ranges }
+    }
+
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub fn get(&self, index: usize) -> Option<&str> {
+        self.ranges.get(index).map(|r| &self.text[r.clone()])
+    }
+
+    /// 是否含有 U+FFFF 以上的扩展区汉字。
+    pub fn contains_ext_char(&self) -> bool {
+        self.text.chars().any(|c| (c as u32) > 0xFFFF)
+    }
+
+    /// 拆成独立字符串（写进度文件时用，保持旧进度格式兼容）。
+    pub fn to_strings(&self) -> Vec<String> {
+        self.ranges
+            .iter()
+            .map(|r| self.text[r.clone()].to_owned())
+            .collect()
+    }
+
+    /// 打乱指定段的字符顺序（其余段与字节区间不变）。
+    pub fn shuffle_segment(&mut self, index: usize) {
+        let Some(range) = self.ranges.get(index).cloned() else {
+            return;
+        };
+        let mut chars: Vec<char> = self.text[range.clone()].chars().collect();
+        shuffle(&mut chars);
+        let shuffled: String = chars.into_iter().collect();
+        self.text.replace_range(range, &shuffled);
+    }
 }
 
 /// 用时间种子做 Fisher-Yates 洗牌（乱序发文 / F5 乱序重打）。
@@ -271,8 +379,71 @@ mod tests {
     }
 
     #[test]
+    fn split_ranges_match_string_segments() {
+        for (text, n) in [
+            ("abcdefg", 3),
+            ("ab\ncd", 2),
+            ("ab\n\ncd", 2),
+            ("ab\n\n\n\ncd", 2),
+            ("a\nb", 1),
+            ("\nabc\n", 2),
+            ("甲乙\n丙丁戊", 2),
+            ("", 3),
+            ("abc", 0),
+            ("abc", 99),
+        ] {
+            let ranges = split_segment_ranges(text, n);
+            let via_ranges: Vec<String> =
+                ranges.iter().map(|r| text[r.clone()].to_owned()).collect();
+            let chars: Vec<char> = text.chars().collect();
+            let size = n.clamp(1, chars.len().max(1));
+            let mut chunks: Vec<Vec<char>> = chars.chunks(size).map(|c| c.to_vec()).collect();
+            for i in 1..chunks.len() {
+                while chunks[i].first() == Some(&'\n') {
+                    let nl = chunks[i].remove(0);
+                    chunks[i - 1].push(nl);
+                }
+            }
+            let expected: Vec<String> =
+                chunks.into_iter().map(|c| c.into_iter().collect()).collect();
+            assert_eq!(via_ranges, expected, "text={text:?} n={n}");
+        }
+    }
+
+    #[test]
+    fn segments_share_backing_text_and_roundtrip() {
+        let mut segs = Segments::from_text("甲乙\n丙丁戊".to_owned(), 2);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs.get(0), Some("甲乙\n"));
+        assert_eq!(segs.get(1), Some("丙"));
+        assert_eq!(segs.get(2), Some("丁戊"));
+        let strings = segs.to_strings();
+        let rebuilt = Segments::from_strings(strings);
+        assert_eq!(rebuilt.to_strings(), vec!["甲乙\n", "丙", "丁戊"]);
+        segs.shuffle_segment(2);
+        assert_eq!(segs.get(0), Some("甲乙\n"));
+        assert_eq!(segs.get(2).unwrap().chars().count(), 2);
+    }
+
+    #[test]
     fn normalize_keeps_newlines() {
         assert_eq!(normalize("a\nb\r\nc\td"), "a\nb\nc d");
+    }
+
+    #[test]
+    fn normalize_unifies_line_separators_and_bom() {
+        assert_eq!(
+            normalize("a\rb\u{2028}c\u{2029}d\u{0085}e\u{000B}f\u{000C}g"),
+            "a\nb\nc\nd\ne\nf\ng"
+        );
+        assert_eq!(normalize("\u{FEFF}开头"), "开头");
+    }
+
+    #[test]
+    fn normalize_nfkc_folds_compat_forms() {
+        assert_eq!(normalize("甲､乙\u{FE11}丙\u{FE51}丁、戊"), "甲、乙、丙、丁、戊");
+        assert_eq!(normalize("甲｡乙、丙．丁"), "甲。乙、丙.丁");
+        assert_eq!(normalize("ＡＢＣ１２３，！"), "ABC123,!");
     }
 
     #[test]

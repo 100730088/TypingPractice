@@ -3,11 +3,28 @@
 
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::dict::loader::base_dir;
-use crate::dict::WubiScheme;
 use crate::model::Mode;
+
+fn default_scheme_key() -> String {
+    "wubi86".to_owned()
+}
+
+/// 兼容旧版进度文件里的枚举名（Wubi86 / Wubi98 / Wubi06），统一转成提示卡片 key。
+fn deserialize_scheme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok(match value.as_str() {
+        "Wubi86" => "wubi86".to_owned(),
+        "Wubi98" => "wubi98".to_owned(),
+        "Wubi06" => "wubi06".to_owned(),
+        _ => value,
+    })
+}
 
 fn progress_path() -> PathBuf {
     base_dir().join("progress.toml")
@@ -33,8 +50,8 @@ pub struct Progress {
     pub file: String,
     #[serde(default)]
     pub mode: Mode,
-    #[serde(default)]
-    pub scheme: WubiScheme,
+    #[serde(default = "default_scheme_key", deserialize_with = "deserialize_scheme")]
+    pub scheme: String,
     /// 本段已用时长（秒，扣除暂停）。
     #[serde(default)]
     pub seconds: f64,
@@ -106,7 +123,7 @@ mod tests {
             selected: 3,
             file: "常用单字.txt".to_owned(),
             mode: Mode::Blind,
-            scheme: WubiScheme::Wubi98,
+            scheme: "wubi98".to_owned(),
             seconds: 12.5,
             key_total: 40,
             key_backspace: 2,
@@ -122,7 +139,7 @@ mod tests {
         assert_eq!(parsed.selected, 3);
         assert_eq!(parsed.file, "常用单字.txt");
         assert_eq!(parsed.mode, Mode::Blind);
-        assert_eq!(parsed.scheme, WubiScheme::Wubi98);
+        assert_eq!(parsed.scheme, "wubi98");
         assert_eq!(parsed.seconds, 12.5);
         assert_eq!((parsed.key_total, parsed.key_corrections), (40, 1));
     }
@@ -133,6 +150,13 @@ mod tests {
         assert_eq!(parsed.segment_index, 2);
         assert!(parsed.segments.is_empty());
         assert_eq!(parsed.mode, Mode::Follow);
-        assert_eq!(parsed.scheme, WubiScheme::Wubi86);
+        assert_eq!(parsed.scheme, "wubi86");
+    }
+
+    #[test]
+    fn legacy_enum_scheme_maps_to_card_key() {
+        let parsed: Progress =
+            toml::from_str("scheme = \"Wubi98\"\n").expect("旧版枚举值也应能解析");
+        assert_eq!(parsed.scheme, "wubi98");
     }
 }

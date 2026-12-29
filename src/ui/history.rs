@@ -562,7 +562,7 @@ fn title_segment_group(
     ];
     let total = widths[0] + widths[1] + 2.0 * pad;
     let capsule = Rect::from_min_size(Pos2::new(left, cy - h * 0.5), Vec2::new(total, h));
-    painter.rect_filled(capsule, CornerRadius::same((h * 0.5) as u8), Color32::from_gray(226));
+    painter.rect_filled(capsule, CornerRadius::same((h * 0.5) as u8), crate::ui::chrome::CAPSULE_TRACK);
 
     let seg_h = h - 2.0 * pad;
     let seg_radius = CornerRadius::same((seg_h * 0.5) as u8);
@@ -572,9 +572,9 @@ fn title_segment_group(
         let seg = Rect::from_min_size(Pos2::new(x, cy - seg_h * 0.5), Vec2::new(widths[i], seg_h));
         let resp = ui.interact(seg, ui.scope_id().with(ids[i]), Sense::click());
         if i == active {
-            painter.rect_filled(seg, seg_radius, Color32::from_rgb(0x20, 0x60, 0xC0));
+            painter.rect_filled(seg, seg_radius, crate::ui::chrome::ACCENT);
         } else if resp.hovered() {
-            painter.rect_filled(seg, seg_radius, Color32::from_gray(238));
+            painter.rect_filled(seg, seg_radius, crate::ui::chrome::CAPSULE_HOVER);
         }
         let color = if i == active { Color32::WHITE } else { Color32::from_gray(90) };
         painter.text(seg.center(), Align2::CENTER_CENTER, labels[i], m.font.clone(), color);
@@ -600,12 +600,18 @@ fn title_pill_button(
     let rect = Rect::from_min_size(Pos2::new(right - w, cy - h * 0.5), Vec2::new(w, h));
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let bg = if resp.hovered() {
-        Color32::from_gray(238)
+        crate::ui::chrome::BUTTON_HOVER
     } else {
-        Color32::from_gray(226)
+        crate::ui::chrome::BUTTON_BG
     };
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, CornerRadius::same((h * 0.5) as u8), bg);
+    painter.rect(
+        rect,
+        CornerRadius::same((h * 0.5) as u8),
+        bg,
+        Stroke::new(1.0, crate::ui::chrome::BUTTON_BORDER),
+        StrokeKind::Inside,
+    );
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1569,6 +1575,7 @@ pub fn ui(ctx: &Context, app: &mut TypingApp) {
         let mut close_requested = esc_close || vctx.input(|i| i.viewport().close_requested());
         let m = Metrics::from_ui(ui);
         ui.spacing_mut().scroll = crate::ui::typing::thin_scroll_style();
+        crate::ui::chrome::apply_control_palette(ui);
         // 滚动条配色：滑块 #BFC1C9、背景 #E0E0E5。
         ui.visuals_mut().widgets.inactive.bg_fill = SCROLL_HANDLE;
         ui.visuals_mut().widgets.hovered.bg_fill = SCROLL_HANDLE;
@@ -1984,6 +1991,7 @@ pub fn cleanup_ui(ctx: &Context, app: &mut TypingApp) {
         let current_size = ui.max_rect().size();
         let gap = ui.spacing().item_spacing.x;
         let full = ui.max_rect();
+        crate::ui::chrome::apply_control_palette(ui);
         crate::ui::chrome::paint_bg(ui, full, crate::ui::chrome::WINDOW_BG);
         let title_h = crate::ui::chrome::draw_title_bar(ui, full, "清理记录", "history_cleanup");
         let body_rect = Rect::from_min_max(
@@ -2112,21 +2120,21 @@ mod tests {
         let lines = [
             crate::store::history::format_line(
                 "2026-12-18 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "a.txt",
                 1,
                 &m,
             ),
             crate::store::history::format_line(
                 "2026-12-19 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "a.txt",
                 1,
                 &m,
             ),
             crate::store::history::format_line(
                 "2026-12-20 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "a.txt",
                 1,
                 &m,
@@ -2163,14 +2171,14 @@ mod tests {
         m.speed = 1.0;
         let r1 = crate::store::history::format_line(
             "2026-12-19 10:00:00",
-            crate::dict::WubiScheme::Wubi86,
+            "五笔86",
             "a.txt",
             1,
             &m,
         );
         let r2 = crate::store::history::format_line(
             "2026-12-19 11:00:00",
-            crate::dict::WubiScheme::Wubi86,
+            "五笔86",
             "b.txt",
             1,
             &m,
@@ -2194,21 +2202,21 @@ mod tests {
         let lines = [
             crate::store::history::format_line(
                 "2026-12-19 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "a.txt",
                 1,
                 &m1,
             ),
             crate::store::history::format_line(
                 "2026-12-19 11:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "b.txt",
                 2,
                 &m2,
             ),
             crate::store::history::format_line(
                 "2026-12-20 09:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "c.txt",
                 3,
                 &m2,
@@ -2264,14 +2272,14 @@ mod tests {
         let lines = [
             crate::store::history::format_line(
                 "2026-12-23 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "a.txt",
                 1,
                 &m,
             ),
             crate::store::history::format_line(
                 "2026-12-25 10:00:00",
-                crate::dict::WubiScheme::Wubi86,
+                "五笔86",
                 "b.txt",
                 1,
                 &m,

@@ -16,6 +16,65 @@ pub const WINDOW_BG: Color32 = Color32::from_rgb(0xEB, 0xEC, 0xF0);
 /// 发文 / 成绩查询窗口的外层底色（灰 240）。
 pub const OUTER_BG: Color32 = Color32::from_gray(240);
 
+/// 发文 / 成绩窗口的胶囊轨道底色。
+pub const CAPSULE_TRACK: Color32 = Color32::from_rgb(0xC9, 0xD0, 0xDB);
+/// 胶囊未选中段悬停底色。
+pub const CAPSULE_HOVER: Color32 = Color32::from_rgb(0xD8, 0xDE, 0xE8);
+/// 发文 / 成绩窗口的普通按钮底色。
+pub const BUTTON_BG: Color32 = Color32::from_rgb(0xDC, 0xE2, 0xEB);
+/// 普通按钮悬停底色。
+pub const BUTTON_HOVER: Color32 = Color32::from_rgb(0xD0, 0xD7, 0xE2);
+/// 普通按钮按下底色。
+pub const BUTTON_ACTIVE: Color32 = Color32::from_rgb(0xC0, 0xC9, 0xD6);
+/// 按钮边框色。
+pub const BUTTON_BORDER: Color32 = Color32::from_rgb(0xAE, 0xB7, 0xC4);
+/// 复选框式按钮未选中底色。
+pub const CHECK_BUTTON_BG: Color32 = Color32::from_rgb(0xDD, 0xE3, 0xEC);
+/// 复选框式按钮悬停底色。
+pub const CHECK_BUTTON_HOVER: Color32 = Color32::from_rgb(0xD2, 0xD9, 0xE4);
+
+/// 给发文 / 成绩窗口内 egui 自绘的按钮、下拉框套用统一按钮配色：
+/// 只改 weak_bg_fill（按钮/下拉底色）与 bg_stroke，bg_fill 留给滚动条使用。
+pub fn apply_control_palette(ui: &mut Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, fill) in [
+        (&mut w.inactive, BUTTON_BG),
+        (&mut w.hovered, BUTTON_HOVER),
+        (&mut w.active, BUTTON_ACTIVE),
+        (&mut w.open, BUTTON_HOVER),
+    ] {
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1.0, BUTTON_BORDER);
+    }
+}
+
+/// 弹层 / 菜单内使用：在普通控件配色基础上，把选中项统一为强调蓝底白字。
+pub fn apply_menu_palette(ui: &mut Ui) {
+    apply_control_palette(ui);
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+}
+
+/// 主菜单 / 右键菜单的扁平菜单项：默认无底色、无边框，
+/// 悬停或展开时浅蓝灰底，选中项强调蓝底白字。
+pub fn apply_flat_menu_palette(ui: &mut Ui) {
+    let w = &mut ui.visuals_mut().widgets;
+    for (state, fill) in [
+        (&mut w.inactive, Color32::TRANSPARENT),
+        (&mut w.hovered, CAPSULE_HOVER),
+        (&mut w.active, BUTTON_ACTIVE),
+        (&mut w.open, CAPSULE_HOVER),
+    ] {
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::NONE;
+        state.corner_radius = CornerRadius::same(3);
+    }
+    let visuals = ui.visuals_mut();
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+}
+
 /// 单行文本的排版宽度（各窗口按文本算控件宽度时共用）。
 pub fn text_width(ui: &Ui, text: &str, font: &FontId) -> f32 {
     ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::BLACK).size().x)

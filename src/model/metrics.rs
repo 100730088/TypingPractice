@@ -247,8 +247,8 @@ mod tests {
 
     #[test]
     fn metrics_follow_original_formulas() {
-        let mut session = Session::new("abcde".into(), Mode::Follow, 1, 1);
-        session.feed("abcde".into());
+        let mut session = Session::new("abcde", Mode::Follow, 1, 1);
+        session.feed("abcde");
         let mut keys = KeyStats::default();
         for _ in 0..10 {
             keys.feed(KeyEvent::Key);
@@ -275,8 +275,8 @@ mod tests {
     fn partial_input_uses_typed_count_for_length_and_accuracy() {
         // 只输入 4/10 个字就结束（双击结束 / 实时记录行）：字数与码长分母都按已输入字数，
         // “正确字数 / 总字数”才能与准确率一致。
-        let mut session = Session::new("abcdefghij".into(), Mode::Follow, 1, 1);
-        session.feed("abcx".into());
+        let mut session = Session::new("abcdefghij", Mode::Follow, 1, 1);
+        session.feed("abcx");
         let mut keys = KeyStats::default();
         for _ in 0..14 {
             keys.feed(KeyEvent::Key);
@@ -295,7 +295,7 @@ mod tests {
     fn key_accuracy_counts_only_physical_backspaces() {
         // 修正（删除字数）可能大于物理退格次数（鼠标选中删除 / Delete 键），
         // 键准只按物理退格扣分，不会被压到 0。
-        let session = Session::new("ab".into(), Mode::Follow, 1, 1);
+        let session = Session::new("ab", Mode::Follow, 1, 1);
         let mut keys = KeyStats::default();
         keys.feed(KeyEvent::Key);
         keys.feed(KeyEvent::Backspace);
@@ -310,8 +310,8 @@ mod tests {
     #[test]
     fn key_accuracy_is_none_without_physical_keys() {
         // 粘贴等不经 Raw Input 的上屏方式：有字数、无物理按键，键准应为“无数据”而不是 0%。
-        let mut session = Session::new("ab".into(), Mode::Follow, 1, 1);
-        session.feed("ab".into());
+        let mut session = Session::new("ab", Mode::Follow, 1, 1);
+        session.feed("ab");
         let m = SessionMetrics::compute(&session, &KeyStats::default(), 2.0);
         assert_eq!(m.char_count, 2);
         assert!((m.accuracy - 100.0).abs() < 1e-9);

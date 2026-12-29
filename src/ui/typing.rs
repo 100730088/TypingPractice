@@ -2,6 +2,8 @@
 //! 对照区 / 输入区 / 指标表格 / 状态栏。
 //! 所有尺寸按可用空间动态计算，不写死。
 
+use std::rc::Rc;
+
 use eframe::egui::{self, Context, FontId, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 
@@ -301,23 +303,12 @@ fn removed_chars(old: &str, new: &str) -> usize {
 
 /// 输入字数不超过本段字数：多出的字（如最后一个字时整词上屏）直接截断丢弃。
 fn clamp_input(input: &mut String, limit: usize) {
-    if input.chars().count() > limit {
-        *input = input.chars().take(limit).collect();
+    if input.len() <= limit {
+        return;
     }
-}
-
-/// 离给定滚动偏移最近的行顶部所在行号。
-fn nearest_row(row_tops: &[f32], offset: f32) -> usize {
-    let mut best = 0usize;
-    let mut best_dist = f32::INFINITY;
-    for (i, &top) in row_tops.iter().enumerate() {
-        let dist = (top - offset).abs();
-        if dist < best_dist {
-            best_dist = dist;
-            best = i;
-        }
+    if let Some((idx, _)) = input.char_indices().nth(limit) {
+        input.truncate(idx);
     }
-    best
 }
 
 /// 示例区字体（按界面设置）。
@@ -397,10 +388,12 @@ pub enum Action {
 
 /// 渲染所需的会话只读快照（避免与 &mut app 借用冲突）。
 struct View {
-    target: Vec<char>,
-    input: Vec<char>,
-    states: Vec<CharState>,
+    target: std::sync::Arc<Vec<char>>,
+    input: std::sync::Arc<Vec<char>>,
+    states: std::sync::Arc<Vec<CharState>>,
     mode: Mode,
+    session_id: u64,
+    input_rev: u64,
     segment: usize,
     total: usize,
     paused: bool,
@@ -421,6 +414,7 @@ struct View {
 
 pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
     let mut action = Action::None;
+    crate::ui::chrome::apply_control_palette(ui);
 
     // 输入法编码泄漏防护：必须在 TextEdit 处理事件之前执行。
     drop_ime_code_leak(app, ctx);
@@ -454,11 +448,11 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
                 clamp_input(&mut app.typing_input, session.target.len());
             }
             if session.input != app.typing_input {
-                let old_len = session.input.chars().count();
+                let old_len = session.input_count();
                 removed = removed_chars(&session.input, &app.typing_input);
-                session.feed(app.typing_input.clone());
+                session.feed(&app.typing_input);
                 // 又输入了新字：高亮回到输入末尾（退出查看/删除错字的状态）。
-                if app.typing_input.chars().count() > old_len {
+                if session.input_count() > old_len {
                     app.overlay_sel = None;
                 }
                 changed = true;
@@ -628,10 +622,10 @@ pub fn ui(app: &mut TypingApp, ui: &mut Ui, ctx: &Context) -> Action {
 /// 从 app 提取渲染所需的全部只读数据。
 fn build_view(app: &TypingApp) -> Option<View> {
     let session = app.session.as_ref()?;
-    // 一次遍历同时得到逐字状态与正确/错误字数，指标计算不再重复扫描输入。
+    // 状态、计数与输入字符都在 feed 时缓存，这里直接共享，不再每帧扫描分配。
     let (states, counts) = session.char_states_with_counts();
-    let input: Vec<char> = session.input.chars().collect();
-    let input_len = input.len();
+    let input = session.input_chars();
+    let input_len = session.input_count();
     // 理论码长在换段 / 码表加载完成时已算好，这里直接读缓存。
     let metrics = SessionMetrics::compute_with(
         session,
@@ -676,6 +670,8 @@ fn build_view(app: &TypingApp) -> Option<View> {
         input,
         states,
         mode: session.mode,
+        session_id: session.id,
+        input_rev: session.input_rev,
         segment: session.segment,
         total: session.total_segments,
         paused: session.is_paused(),
@@ -688,6 +684,310 @@ fn build_view(app: &TypingApp) -> Option<View> {
         text_name,
         highlight,
     })
+}
+
+/// 一行对应的目标字区间（`newline` 为行尾 `\n` 的下标，不包含在 start..end 内）。
+#[derive(Debug, Clone, Copy)]
+struct RowSpan {
+    start: usize,
+    end: usize,
+    newline: Option<usize>,
+}
+
+impl RowSpan {
+    fn char_end(&self) -> usize {
+        self.newline.map_or(self.end, |n| n + 1)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RowCacheKey {
+    session_id: u64,
+    target_len: usize,
+    wrap_bits: u32,
+    font_id: FontId,
+    ppp_bits: u32,
+    mode: Mode,
+    display_rev: u64,
+}
+
+/// 对照区 / 覆盖区虚拟行缓存：只保存每行的字符区间，
+/// 每帧只为可见的若干行构建 LayoutJob 与 Galley，长文不再整篇排版。
+#[derive(Debug, Default)]
+pub struct RowLayoutCache {
+    key: Option<RowCacheKey>,
+    rows: Option<Rc<Vec<RowSpan>>>,
+}
+
+/// 与 epaint 换行判定一致的断点候选（用于预览区按词换行）。
+#[derive(Clone, Copy, Default)]
+struct BreakCandidates {
+    space: Option<usize>,
+    cjk: Option<usize>,
+    pre_cjk: Option<usize>,
+    dash: Option<usize>,
+    punctuation: Option<usize>,
+    any: Option<usize>,
+}
+
+impl BreakCandidates {
+    fn add(&mut self, index: usize, ch: char, next: Option<char>) {
+        if is_breaking_space(ch) {
+            self.space = Some(index);
+        } else if is_cjk(ch) && next.is_none_or(is_cjk_break_allowed) {
+            self.cjk = Some(index);
+        } else if ch == '-' {
+            self.dash = Some(index);
+        } else if ch.is_ascii_punctuation() {
+            self.punctuation = Some(index);
+        } else if next.is_some_and(is_cjk) {
+            self.pre_cjk = Some(index);
+        }
+        self.any = Some(index);
+    }
+
+    fn word_boundary(&self) -> Option<usize> {
+        [self.space, self.cjk, self.pre_cjk]
+            .into_iter()
+            .max()
+            .flatten()
+    }
+
+    fn get(&self, break_anywhere: bool) -> Option<usize> {
+        if break_anywhere {
+            self.any
+        } else {
+            self.word_boundary()
+                .or(self.dash)
+                .or(self.punctuation)
+                .or(self.any)
+        }
+    }
+
+    fn forget_before(&mut self, index: usize) {
+        for slot in [
+            &mut self.space,
+            &mut self.cjk,
+            &mut self.pre_cjk,
+            &mut self.dash,
+            &mut self.punctuation,
+            &mut self.any,
+        ] {
+            if slot.is_some_and(|s| s < index) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn is_breaking_space(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\u{00A0}' | '\u{2007}' | '\u{202F}')
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+        || ('\u{3400}'..='\u{4DBF}').contains(&c)
+        || ('\u{2B740}'..='\u{2B81F}').contains(&c)
+        || ('\u{3040}'..='\u{309F}').contains(&c)
+        || ('\u{30A0}'..='\u{30FF}').contains(&c)
+}
+
+fn is_cjk_break_allowed(c: char) -> bool {
+    !")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。.！％），．：；？］”’…".contains(c)
+}
+
+fn char_advance_points<F: FnMut(&FontId, char) -> f32>(
+    font_id: &FontId,
+    ch: char,
+    measure: &mut F,
+) -> f32 {
+    if ch == '\t' {
+        4.0 * measure(font_id, ' ')
+    } else if ch == '\u{2009}' || ch == '\u{202F}' {
+        0.5 * measure(font_id, ' ')
+    } else {
+        measure(font_id, ch)
+    }
+}
+
+/// 目标文本按对照区显示字形（空格→␣、盲打未输入→●）计算换行位置。
+/// 换行位置依赖每个字的像素取整位置，与 epaint `break_anywhere` 的换行规则一致。
+fn build_target_rows<F: FnMut(&FontId, char) -> f32>(
+    chars: &[char],
+    states: &[CharState],
+    mode: Mode,
+    font_id: &FontId,
+    wrap_w: f32,
+    ppp: f32,
+    measure: &mut F,
+) -> Vec<RowSpan> {
+    let blind = mode == Mode::Blind;
+    let ppp = ppp.max(0.01);
+    let mut rows = Vec::new();
+    let mut row_start = 0usize;
+    let mut cursor_px = 0.0_f32;
+    let mut row_start_px = 0.0_f32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
+            rows.push(RowSpan {
+                start: row_start,
+                end: i,
+                newline: Some(i),
+            });
+            i += 1;
+            row_start = i;
+            cursor_px = 0.0;
+            row_start_px = 0.0;
+            continue;
+        }
+        let state = states.get(i).copied().unwrap_or(CharState::Pending);
+        let display = if blind && matches!(state, CharState::Pending | CharState::Current) {
+            '●'
+        } else if ch == ' ' {
+            '␣'
+        } else {
+            ch
+        };
+        let adv_px = char_advance_points(font_id, display, measure) * ppp;
+        let gx_px = cursor_px.round();
+        let max_x_px = gx_px + adv_px;
+        let potential = (max_x_px - row_start_px) / ppp;
+        if i > row_start && wrap_w < potential {
+            rows.push(RowSpan {
+                start: row_start,
+                end: i,
+                newline: None,
+            });
+            row_start = i;
+            row_start_px = gx_px;
+        }
+        cursor_px += adv_px;
+        i += 1;
+    }
+    rows.push(RowSpan {
+        start: row_start,
+        end: chars.len(),
+        newline: None,
+    });
+    rows
+}
+
+/// 预览区虚拟换行（按原 TextEdit 的按词换行规则）：只保存每行字节区间。
+pub(crate) fn build_preview_rows<F: FnMut(&FontId, char) -> f32>(
+    text: &str,
+    font_id: &FontId,
+    wrap_w: f32,
+    ppp: f32,
+    measure: &mut F,
+) -> Vec<crate::ui::push::PreviewRow> {
+    let ppp = ppp.max(0.01);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut xs = vec![0.0_f32; chars.len()];
+    let mut rows = Vec::new();
+    let mut row_start = 0usize;
+    let mut cursor_px = 0.0_f32;
+    let mut row_start_px = 0.0_f32;
+    let mut candidates = BreakCandidates::default();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte, ch) = chars[i];
+        if ch == '\n' {
+            let start_byte = if row_start < chars.len() {
+                chars[row_start].0
+            } else {
+                text.len()
+            };
+            rows.push(crate::ui::push::PreviewRow {
+                start: start_byte,
+                end: byte,
+            });
+            i += 1;
+            row_start = i;
+            cursor_px = 0.0;
+            row_start_px = 0.0;
+            candidates = BreakCandidates::default();
+            continue;
+        }
+        let adv_px = char_advance_points(font_id, ch, measure) * ppp;
+        let gx_px = cursor_px.round();
+        let max_x_px = gx_px + adv_px;
+        let potential = (max_x_px - row_start_px) / ppp;
+        if row_start < i && wrap_w < potential {
+            if let Some(last) = candidates.get(false) {
+                let end_byte = chars.get(last + 1).map(|(b, _)| *b).unwrap_or(text.len());
+                rows.push(crate::ui::push::PreviewRow {
+                    start: chars[row_start].0,
+                    end: end_byte,
+                });
+                row_start = last + 1;
+                row_start_px = if row_start == i { gx_px } else { xs[row_start] };
+                candidates.forget_before(row_start);
+            }
+        }
+        xs[i] = gx_px;
+        let next = chars
+            .get(i + 1)
+            .map(|(_, c)| *c)
+            .filter(|c| *c != '\n');
+        candidates.add(i, ch, next);
+        cursor_px += adv_px;
+        i += 1;
+    }
+    let start_byte = if row_start < chars.len() {
+        chars[row_start].0
+    } else {
+        text.len()
+    };
+    rows.push(crate::ui::push::PreviewRow {
+        start: start_byte,
+        end: text.len(),
+    });
+    rows
+}
+
+fn target_rows(
+    ui: &Ui,
+    app: &TypingApp,
+    view: &View,
+    font_id: &FontId,
+    wrap_w: f32,
+) -> Rc<Vec<RowSpan>> {
+    let ppp = ui.ctx().pixels_per_point();
+    let key = RowCacheKey {
+        session_id: view.session_id,
+        target_len: view.target.len(),
+        wrap_bits: wrap_w.to_bits(),
+        font_id: font_id.clone(),
+        ppp_bits: ppp.to_bits(),
+        mode: view.mode,
+        display_rev: if view.mode == Mode::Blind {
+            view.input_rev
+        } else {
+            0
+        },
+    };
+    let mut cache = app.row_cache.borrow_mut();
+    if cache.key.as_ref() != Some(&key) {
+        let rows = ui.fonts_mut(|fonts| {
+            build_target_rows(
+                &view.target,
+                &view.states,
+                view.mode,
+                font_id,
+                wrap_w,
+                ppp,
+                &mut |font, ch| fonts.glyph_width(font, ch),
+            )
+        });
+        cache.key = Some(key);
+        cache.rows = Some(Rc::new(rows));
+    }
+    cache
+        .rows
+        .clone()
+        .unwrap_or_else(|| Rc::new(Vec::new()))
 }
 
 /// 对照区：原文逐字着色，按设置显示若干行；原生 ScrollArea 提供可见滚动条，
@@ -713,34 +1013,16 @@ fn draw_compare_area(
         .max(1.0);
     // 按像素取整并固定行高，各行高度完全一致，滚到底部时不会露出上一行残边。
     let line_h = line_height_for(ui.ctx(), font_id);
-
-    let target: String = view.target.iter().collect();
-    let job = build_compare_job(
-        &target,
-        &view.states,
-        view.mode,
-        font_id,
-        compare_color,
-        wrong,
-        current_bg,
-        view.highlight,
-        wrap_w,
-        line_h,
-    );
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let row_heights: Vec<f32> = galley.rows.iter().map(|r| r.rect().height()).collect();
-    let total_rows = row_heights.len();
-    let total_h: f32 = row_heights.iter().sum();
+    let rows = target_rows(ui, app, view, font_id, wrap_w);
+    let total_rows = rows.len();
+    let total_h = total_rows as f32 * line_h;
     // 框体高度固定为所设行数，不随内容多少伸缩。
     let visible_h = line_h * visible_rows as f32;
     let max_top_row = total_rows.saturating_sub(visible_rows);
-    let mut row_tops = Vec::with_capacity(total_rows);
-    let mut acc = 0.0_f32;
-    for h in &row_heights {
-        row_tops.push(acc);
-        acc += h;
-    }
-    let current_row = row_index_for_char(&galley, view.highlight);
+    let current_row = row_index_for_char(&rows, view.highlight);
+    let nearest_row = |offset: f32| -> usize {
+        ((offset / line_h).round().max(0.0) as usize).min(max_top_row)
+    };
 
     let focus_id = compare_focus_id();
     let focused = ui.memory(|m| m.has_focus(focus_id));
@@ -751,17 +1033,17 @@ fn draw_compare_area(
         let delta = app.compare_key_rows;
         app.compare_key_rows = 0;
         let base = target_y.unwrap_or(app.compare_scroll_y);
-        let cur_top = nearest_row(&row_tops, base);
+        let cur_top = nearest_row(base);
         let new_top = (cur_top as i32 + delta).clamp(0, max_top_row as i32) as usize;
-        target_y = Some(row_tops.get(new_top).copied().unwrap_or(0.0));
+        target_y = Some(new_top as f32 * line_h);
     }
     if app.compare_follow_pending {
         app.compare_follow_pending = false;
         let base = target_y.unwrap_or(app.compare_scroll_y);
-        let top_row = nearest_row(&row_tops, base);
+        let top_row = nearest_row(base);
         if current_row < top_row || current_row >= top_row + visible_rows {
             let new_top = current_row.min(max_top_row);
-            target_y = Some(row_tops.get(new_top).copied().unwrap_or(0.0));
+            target_y = Some(new_top as f32 * line_h);
         }
     }
 
@@ -801,7 +1083,6 @@ fn draw_compare_area(
 
         // 预留滚动条占位宽度，避免滚动条出现时把框体撑宽。
         let scroll_w = content_w - SCROLLBAR_ALLOC;
-        let mut content_min = egui::Pos2::ZERO;
         let output = ui
             .scope(|ui| {
                 apply_scrollbar_colors(ui);
@@ -816,12 +1097,66 @@ fn draw_compare_area(
                 if let Some(y) = target_y {
                     area = area.vertical_scroll_offset(y);
                 }
-                area.show(ui, |ui| {
+                area.show_viewport(ui, |ui, viewport| {
                     ui.set_width(scroll_w);
                     let (rect, _) = ui
                         .allocate_exact_size(egui::vec2(scroll_w, total_h), egui::Sense::hover());
-                    content_min = rect.min;
-                    ui.painter().galley(rect.min, galley.clone(), compare_color);
+                    let content_min = rect.min;
+                    let painter = ui.painter().clone();
+                    let mark_color = ui.visuals().weak_text_color();
+                    let mark_font = FontId::new(
+                        (font_id.size * 0.5).max(8.0),
+                        font_id.family.clone(),
+                    );
+                    let (first, last) = visible_rows_range(viewport, line_h, total_rows);
+                    let chars: &[char] = &view.target;
+                    for row_idx in first..last {
+                        let row = &rows[row_idx];
+                        let row_y = content_min.y + row_idx as f32 * line_h;
+                        let row_chars = &chars[row.start..row.end];
+                        if !row_chars.is_empty() {
+                            let job = build_compare_job(
+                                row_chars,
+                                row.start,
+                                &view.states,
+                                view.mode,
+                                font_id,
+                                compare_color,
+                                wrong,
+                                current_bg,
+                                view.highlight,
+                                line_h,
+                            );
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let pos = egui::pos2(content_min.x, row_y);
+                            painter.galley(pos, galley.clone(), compare_color);
+                            if row.newline.is_some() {
+                                let here = galley.pos_from_cursor(egui::text::CCursor::new(
+                                    row_chars.len(),
+                                ));
+                                let mark_pos = egui::pos2(
+                                    pos.x + here.min.x + 2.0,
+                                    pos.y + (here.min.y + here.max.y) * 0.5,
+                                );
+                                painter.text(
+                                    mark_pos,
+                                    egui::Align2::LEFT_CENTER,
+                                    "↵",
+                                    mark_font.clone(),
+                                    mark_color,
+                                );
+                            }
+                        } else if row.newline.is_some() {
+                            let mark_pos = egui::pos2(content_min.x + 2.0, row_y + line_h * 0.5);
+                            painter.text(
+                                mark_pos,
+                                egui::Align2::LEFT_CENTER,
+                                "↵",
+                                mark_font.clone(),
+                                mark_color,
+                            );
+                        }
+                    }
                 })
             })
             .inner;
@@ -829,17 +1164,6 @@ fn draw_compare_area(
         ui.spacing_mut().scroll = prev_scroll;
         ui.spacing_mut().item_spacing.y = prev_spacing_y;
 
-        // 行尾画出换行符标记（↵），便于看清换行位置。
-        let mark_painter = ui.painter().with_clip_rect(area_rect);
-        draw_newline_marks(
-            &mark_painter,
-            &galley,
-            &view.target,
-            font_id,
-            ui.visuals().weak_text_color(),
-            content_min,
-            area_rect,
-        );
         app.compare_scroll_y = output.state.clamped_offset().y;
     });
 }
@@ -870,10 +1194,24 @@ fn push_run(
     run.clear();
 }
 
+fn visible_rows_range(
+    viewport: egui::Rect,
+    line_h: f32,
+    total_rows: usize,
+) -> (usize, usize) {
+    let first = ((viewport.min.y / line_h).floor() as isize - 1).max(0) as usize;
+    let last = (((viewport.max.y / line_h).ceil() as isize) + 1).max(1) as usize;
+    let first = first.min(total_rows);
+    let last = last.min(total_rows).max(first);
+    (first, last)
+}
+
 /// 对照区逐字 LayoutJob：正确/错误/当前字分别着色，当前字带底色。
 /// 底色由 `highlight` 指定（覆盖模式左右键移动高亮时只移动底色，不改变字色）。
+#[allow(clippy::too_many_arguments)]
 fn build_compare_job(
-    text: &str,
+    chars: &[char],
+    offset: usize,
     states: &[CharState],
     mode: Mode,
     font_id: &FontId,
@@ -881,7 +1219,6 @@ fn build_compare_job(
     wrong: egui::Color32,
     current_bg: egui::Color32,
     highlight: usize,
-    wrap_w: f32,
     line_h: f32,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -890,7 +1227,8 @@ fn build_compare_job(
     let mut run = String::new();
     let mut run_color = compare_color;
 
-    for (i, ch) in text.chars().enumerate() {
+    for (j, ch) in chars.iter().copied().enumerate() {
+        let i = offset + j;
         let state = states.get(i).copied().unwrap_or(CharState::Pending);
         let display = if ch == '\n' {
             '\n'
@@ -950,27 +1288,24 @@ fn build_compare_job(
         run.push(display);
     }
     push_run(&mut job, &mut run, run_color, &font, line_h);
-    job.wrap.max_width = wrap_w;
-    job.wrap.break_anywhere = true;
+    job.wrap.max_width = f32::INFINITY;
     job
 }
 
-/// galley 中第 char_idx 个字符所在的行号（换行符归属它所在的那一行）。
-fn row_index_for_char(galley: &egui::text::Galley, char_idx: usize) -> usize {
-    let mut seen = 0usize;
-    for (row_idx, row) in galley.rows.iter().enumerate() {
-        let count = row.glyphs.len() + usize::from(row.ends_with_newline);
-        if char_idx < seen + count {
-            return row_idx;
+/// 行列表里第 char_idx 个字符所在的行号（换行符归属它所在的那一行）。
+fn row_index_for_char(rows: &[RowSpan], char_idx: usize) -> usize {
+    for (idx, row) in rows.iter().enumerate() {
+        if char_idx < row.char_end() {
+            return idx;
         }
-        seen += count;
     }
-    galley.rows.len().saturating_sub(1)
+    rows.len().saturating_sub(1)
 }
 
 /// 输入区右键菜单（分栏输入框 / 覆盖模式示例框共用）：发文 / 重打本段 / 换段。
 fn input_context_menu(app: &mut TypingApp, resp: &egui::Response) {
     egui::Popup::context_menu(resp).show(|ui| {
+        crate::ui::chrome::apply_flat_menu_palette(ui);
         apply_menu_scrollbar_colors(ui);
         ui.set_min_width(120.0);
         if ui.button("发文… (F2)").clicked() {
@@ -1069,28 +1404,48 @@ fn draw_typing_area(
                     // 自定义 layouter：与对照区同样的逐字颜色 + 允许任意字符处换行，
                     // 这样 TextEdit 自己绘制的文本就是彩色结果，无需再覆盖一层自绘。
                     let mode = view.mode;
-                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let job = build_input_job(
-                            buf.as_str(),
-                            &view.states,
-                            mode,
-                            font_id,
-                            input_color,
-                            wrong,
-                            wrap_width.min(wrap_w),
-                            line_h,
-                        );
-                        ui.fonts_mut(|f| f.layout_job(job))
+                    let salt = GalleyCache::salt(&(
+                        view.session_id,
+                        mode as u8,
+                        &font_id,
+                        input_color.to_srgba_unmultiplied(),
+                        wrong.to_srgba_unmultiplied(),
+                        line_h.to_bits(),
+                    ));
+                    let out = {
+                        let galley_cache = &app.input_galley_cache;
+                        let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let wrap = wrap_width.min(wrap_w);
+                            galley_cache.borrow_mut().layout(
+                                ui,
+                                view.input_rev,
+                                salt,
+                                wrap,
+                                buf.as_str(),
+                                || {
+                                    build_input_job(
+                                        buf.as_str(),
+                                        &view.states,
+                                        mode,
+                                        font_id,
+                                        input_color,
+                                        wrong,
+                                        wrap,
+                                        line_h,
+                                    )
+                                },
+                            )
+                        };
+                        egui::TextEdit::multiline(&mut app.typing_input)
+                            .id(typing_input_id())
+                            .font(font_id.clone())
+                            .desired_width(text_w)
+                            .desired_rows(input_rows)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .layouter(&mut layouter)
+                            .show(ui)
                     };
-                    let out = egui::TextEdit::multiline(&mut app.typing_input)
-                        .id(typing_input_id())
-                        .font(font_id.clone())
-                        .desired_width(text_w)
-                        .desired_rows(input_rows)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .layouter(&mut layouter)
-                        .show(ui);
 
                     input_context_menu(app, &out.response);
 
@@ -1150,6 +1505,81 @@ fn draw_typing_area(
         ui.spacing_mut().scroll = prev_scroll;
         ui.spacing_mut().item_spacing.y = prev_spacing_y;
     });
+}
+
+/// TextEdit layouter 的 Galley 缓存：文本修订号、布局参数、换行宽度与文本内容
+/// 都未变时直接复用上一份排版结果，避免每帧重建 LayoutJob 与整篇 Galley。
+#[derive(Default)]
+pub(crate) struct GalleyCache {
+    key: Option<GalleyKey>,
+    galley: Option<std::sync::Arc<egui::Galley>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GalleyKey {
+    rev: u64,
+    salt: u64,
+    wrap_bits: u32,
+    len: usize,
+    hash: u64,
+}
+
+impl std::fmt::Debug for GalleyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GalleyCache")
+            .field("key", &self.key)
+            .field("cached", &self.galley.is_some())
+            .finish()
+    }
+}
+
+impl GalleyCache {
+    /// 把不参与独立键控的布局参数（字体、颜色、模式等）折叠成一个哈希盐。
+    pub(crate) fn salt<T: std::hash::Hash>(value: &T) -> u64 {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub(crate) fn layout<F>(
+        &mut self,
+        ui: &Ui,
+        rev: u64,
+        salt: u64,
+        wrap_width: f32,
+        text: &str,
+        build: F,
+    ) -> std::sync::Arc<egui::Galley>
+    where
+        F: FnOnce() -> egui::text::LayoutJob,
+    {
+        let key = GalleyKey {
+            rev,
+            salt,
+            wrap_bits: wrap_width.to_bits(),
+            len: text.len(),
+            hash: fnv1a(text.as_bytes()),
+        };
+        if self.key.as_ref() == Some(&key) {
+            if let Some(galley) = &self.galley {
+                return galley.clone();
+            }
+        }
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(build()));
+        self.key = Some(key);
+        self.galley = Some(galley.clone());
+        galley
+    }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// 输入区逐字 LayoutJob：错字红色，其余正确色；行高固定为 line_h。
@@ -1218,30 +1648,14 @@ fn draw_overlay_area(
     let line_h = line_height_for(ui.ctx(), font_id);
     let viewport_h = line_h * visible_rows as f32;
 
-    let target: String = view.target.iter().collect();
-    let job = build_overlay_job(
-        &target,
-        &view.states,
-        view.mode,
-        font_id,
-        compare_color,
-        current_bg,
-        view.highlight,
-        wrap_w,
-        line_h,
-    );
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let row_heights: Vec<f32> = galley.rows.iter().map(|r| r.rect().height()).collect();
-    let total_rows = row_heights.len();
-    let total_h: f32 = row_heights.iter().sum();
+    let rows = target_rows(ui, app, view, font_id, wrap_w);
+    let total_rows = rows.len();
+    let total_h = total_rows as f32 * line_h;
     let max_top_row = total_rows.saturating_sub(visible_rows);
-    let mut row_tops = Vec::with_capacity(total_rows);
-    let mut acc = 0.0_f32;
-    for h in &row_heights {
-        row_tops.push(acc);
-        acc += h;
-    }
-    let current_row = row_index_for_char(&galley, view.highlight);
+    let current_row = row_index_for_char(&rows, view.highlight);
+    let nearest_row = |offset: f32| -> usize {
+        ((offset / line_h).round().max(0.0) as usize).min(max_top_row)
+    };
 
     // 本帧需要一次性应用的滚动目标：复位 / 键盘翻页 / 自动跟随当前字。
     let mut target_y: Option<f32> = app.compare_scroll_target.take();
@@ -1249,17 +1663,17 @@ fn draw_overlay_area(
         let delta = app.compare_key_rows;
         app.compare_key_rows = 0;
         let base = target_y.unwrap_or(app.compare_scroll_y);
-        let cur_top = nearest_row(&row_tops, base);
+        let cur_top = nearest_row(base);
         let new_top = (cur_top as i32 + delta).clamp(0, max_top_row as i32) as usize;
-        target_y = Some(row_tops.get(new_top).copied().unwrap_or(0.0));
+        target_y = Some(new_top as f32 * line_h);
     }
     if app.compare_follow_pending {
         app.compare_follow_pending = false;
         let base = target_y.unwrap_or(app.compare_scroll_y);
-        let top_row = nearest_row(&row_tops, base);
+        let top_row = nearest_row(base);
         if current_row < top_row || current_row >= top_row + visible_rows {
             let new_top = current_row.min(max_top_row);
-            target_y = Some(row_tops.get(new_top).copied().unwrap_or(0.0));
+            target_y = Some(new_top as f32 * line_h);
         }
     }
 
@@ -1297,7 +1711,6 @@ fn draw_overlay_area(
         // 与示例框一致：预留滚动条占位宽度，滚动条出现时框体宽度不变。
         let scroll_w = content_w - SCROLLBAR_ALLOC;
         let text_w = (content_w - SCROLLBAR_SPACE).max(1.0);
-        let mut content_min = egui::Pos2::ZERO;
         let output = ui
             .scope(|ui| {
                 apply_scrollbar_colors(ui);
@@ -1312,14 +1725,150 @@ fn draw_overlay_area(
                 if let Some(y) = target_y {
                     area = area.vertical_scroll_offset(y);
                 }
-                area.show(ui, |ui| {
+                area.show_viewport(ui, |ui, viewport| {
                     ui.set_width(scroll_w);
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(scroll_w, total_h),
                         egui::Sense::hover(),
                     );
-                    content_min = rect.min;
-                    ui.painter().galley(rect.min, galley.clone(), compare_color);
+                    let content_min = rect.min;
+                    let painter = ui.painter().clone();
+                    let mark_color = ui.visuals().weak_text_color();
+                    let mark_font = FontId::new(
+                        (font_id.size * 0.5).max(8.0),
+                        font_id.family.clone(),
+                    );
+                    let small = FontId::new(
+                        (font_id.size * 0.52).max(9.0),
+                        font_id.family.clone(),
+                    );
+                    let example_font = FontId::new(small.size + 4.0, font_id.family.clone());
+                    let (first, last) = visible_rows_range(viewport, line_h, total_rows);
+                    let chars: &[char] = &view.target;
+
+                    for row_idx in first..last {
+                        let row = &rows[row_idx];
+                        let row_y = content_min.y + row_idx as f32 * line_h;
+                        let row_chars = &chars[row.start..row.end];
+                        let galley = if row_chars.is_empty() {
+                            None
+                        } else {
+                            let job = build_overlay_job(
+                                row_chars,
+                                row.start,
+                                &view.states,
+                                view.mode,
+                                font_id,
+                                compare_color,
+                                current_bg,
+                                view.highlight,
+                                line_h,
+                            );
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            painter.galley(
+                                egui::pos2(content_min.x, row_y),
+                                galley.clone(),
+                                compare_color,
+                            );
+                            Some(galley)
+                        };
+
+                        if row.newline.is_some() {
+                            let end_x = galley.as_ref().map_or(0.0, |g| {
+                                if row_chars.is_empty() {
+                                    0.0
+                                } else {
+                                    g.pos_from_cursor(egui::text::CCursor::new(
+                                        row_chars.len(),
+                                    ))
+                                    .min
+                                    .x
+                                }
+                            });
+                            let mark_pos =
+                                egui::pos2(content_min.x + end_x + 2.0, row_y + line_h * 0.5);
+                            painter.text(
+                                mark_pos,
+                                egui::Align2::LEFT_CENTER,
+                                "↵",
+                                mark_font.clone(),
+                                mark_color,
+                            );
+                        }
+
+                        if view.input.is_empty() {
+                            continue;
+                        }
+                        for idx in row.start..row.char_end() {
+                            if view.states.get(idx) != Some(&CharState::Wrong) {
+                                continue;
+                            }
+                            let Some(ch) = view.input.get(idx).copied() else {
+                                continue;
+                            };
+                            let Some(example) = chars.get(idx).copied() else {
+                                continue;
+                            };
+                            let (x0_local, x1_local, top, bottom) =
+                                if idx < row.end {
+                                    if let Some(g) = &galley {
+                                        let local = idx - row.start;
+                                        let here = g.pos_from_cursor(
+                                            egui::text::CCursor::new(local),
+                                        );
+                                        let next = g.pos_from_cursor(
+                                            egui::text::CCursor::new(local + 1),
+                                        );
+                                        let x0 = here.min.x;
+                                        let mut x1 = next.min.x;
+                                        if (next.min.y - here.min.y).abs() > 0.5
+                                            || x1 - x0 < 1.0
+                                        {
+                                            x1 = x0 + font_id.size * 0.9;
+                                        }
+                                        (x0, x1, row_y + here.min.y, row_y + here.max.y)
+                                    } else {
+                                        (0.0, font_id.size * 0.9, row_y, row_y + line_h)
+                                    }
+                                } else {
+                                    let end_x = galley.as_ref().map_or(0.0, |g| {
+                                        if row_chars.is_empty() {
+                                            0.0
+                                        } else {
+                                            g.pos_from_cursor(egui::text::CCursor::new(
+                                                row_chars.len(),
+                                            ))
+                                            .min
+                                            .x
+                                        }
+                                    });
+                                    (
+                                        end_x,
+                                        end_x + font_id.size * 0.9,
+                                        row_y,
+                                        row_y + line_h,
+                                    )
+                                };
+                            let x0 = content_min.x + x0_local;
+                            let x1 = content_min.x + x1_local;
+                            let mid = (top + bottom) * 0.5;
+                            let cx = (x0 + x1) * 0.5;
+                            painter.text(
+                                egui::pos2(cx, (top + mid) * 0.5),
+                                egui::Align2::CENTER_CENTER,
+                                visible_mark(example),
+                                example_font.clone(),
+                                compare_color,
+                            );
+                            painter.text(
+                                egui::pos2(cx, (mid + bottom) * 0.5),
+                                egui::Align2::CENTER_CENTER,
+                                visible_mark(ch),
+                                small.clone(),
+                                wrong,
+                            );
+                        }
+                    }
 
                     // 输入层：与示例文本同一字体、同一行高、同一换行宽度。
                     // 输入层完全透明：已上屏的字由示例原文着色显示；IME 组合中的编码
@@ -1343,25 +1892,43 @@ fn draw_overlay_area(
                     visuals.text_cursor.stroke.color = egui::Color32::TRANSPARENT;
                     visuals.text_cursor.preview = false;
                     let committed = view.input.len();
-                    let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-                        let job = build_overlay_input_job(
-                            buf.as_str(),
-                            committed,
-                            font_id,
-                            wrap_width.min(wrap_w),
-                            line_h,
-                        );
-                        ui.fonts_mut(|f| f.layout_job(job))
+                    let salt = GalleyCache::salt(&(
+                        view.session_id,
+                        committed,
+                        font_id,
+                        line_h.to_bits(),
+                    ));
+                    let out = {
+                        let galley_cache = &app.input_galley_cache;
+                        let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                            let wrap = wrap_width.min(wrap_w);
+                            galley_cache.borrow_mut().layout(
+                                ui,
+                                view.input_rev,
+                                salt,
+                                wrap,
+                                buf.as_str(),
+                                || {
+                                    build_overlay_input_job(
+                                        buf.as_str(),
+                                        committed,
+                                        font_id,
+                                        wrap,
+                                        line_h,
+                                    )
+                                },
+                            )
+                        };
+                        egui::TextEdit::multiline(&mut app.typing_input)
+                            .id(typing_input_id())
+                            .font(font_id.clone())
+                            .desired_width(text_w)
+                            .desired_rows(visible_rows.max(total_rows))
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .layouter(&mut layouter)
+                            .show(&mut edit_ui)
                     };
-                    let out = egui::TextEdit::multiline(&mut app.typing_input)
-                        .id(typing_input_id())
-                        .font(font_id.clone())
-                        .desired_width(text_w)
-                        .desired_rows(visible_rows.max(total_rows))
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .layouter(&mut layouter)
-                        .show(&mut edit_ui);
 
                     input_context_menu(app, &out.response);
 
@@ -1379,14 +1946,11 @@ fn draw_overlay_area(
                         let keep_y = if let Some(y) = target_y {
                             y
                         } else {
-                            let top_row = nearest_row(&row_tops, app.compare_scroll_y);
+                            let top_row = nearest_row(app.compare_scroll_y);
                             if current_row >= top_row && current_row < top_row + visible_rows {
                                 app.compare_scroll_y
                             } else {
-                                row_tops
-                                    .get(current_row.min(max_top_row))
-                                    .copied()
-                                    .unwrap_or(0.0)
+                                current_row.min(max_top_row) as f32 * line_h
                             }
                         };
                         let target_rect = egui::Rect::from_min_size(
@@ -1406,32 +1970,6 @@ fn draw_overlay_area(
 
         ui.spacing_mut().scroll = prev_scroll;
         ui.spacing_mut().item_spacing.y = prev_spacing_y;
-
-        // 行尾画出换行符标记（↵），便于看清换行位置。
-        let mark_painter = ui.painter().with_clip_rect(area_rect);
-        draw_newline_marks(
-            &mark_painter,
-            &galley,
-            &view.target,
-            font_id,
-            ui.visuals().weak_text_color(),
-            content_min,
-            area_rect,
-        );
-        // 错字格内分上下两栏：上方示例字、下方实际输入的字。
-        // 必须按示例框可见区域裁剪，否则滚出可见区的行会画到标题栏上。
-        if !view.input.is_empty() {
-            draw_wrong_cells(
-                ui,
-                &galley,
-                view,
-                font_id,
-                compare_color,
-                wrong,
-                content_min,
-                area_rect,
-            );
-        }
     });
 }
 
@@ -1440,14 +1978,14 @@ fn draw_overlay_area(
 /// 未输入的位置保留示例原文；盲打时未输入部分仍用 ●。
 #[allow(clippy::too_many_arguments)]
 fn build_overlay_job(
-    text: &str,
+    chars: &[char],
+    offset: usize,
     states: &[CharState],
     mode: Mode,
     font_id: &FontId,
     compare_color: egui::Color32,
     current_bg: egui::Color32,
     highlight: usize,
-    wrap_w: f32,
     line_h: f32,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -1456,7 +1994,8 @@ fn build_overlay_job(
     let mut run = String::new();
     let mut run_color = compare_color;
 
-    for (i, ch) in text.chars().enumerate() {
+    for (j, ch) in chars.iter().copied().enumerate() {
+        let i = offset + j;
         let state = states.get(i).copied().unwrap_or(CharState::Pending);
         let display = if ch == '\n' {
             '\n'
@@ -1515,8 +2054,7 @@ fn build_overlay_job(
         run.push(display);
     }
     push_run(&mut job, &mut run, run_color, &font, line_h);
-    job.wrap.max_width = wrap_w;
-    job.wrap.break_anywhere = true;
+    job.wrap.max_width = f32::INFINITY;
     job
 }
 
@@ -1533,106 +2071,34 @@ fn build_overlay_input_job(
     let mut job = egui::text::LayoutJob::default();
     let font = font_id.clone();
     let composing_font = egui::FontId::new(1.0, font_id.family.clone());
+    let mut run = String::with_capacity(text.len());
+    let mut run_committed = true;
+    let mut has_run = false;
     for (i, ch) in text.chars().enumerate() {
-        let format = egui::text::TextFormat {
-            font_id: if i < committed {
-                font.clone()
-            } else {
-                composing_font.clone()
-            },
-            color: egui::Color32::TRANSPARENT,
-            line_height: Some(line_h),
-            ..Default::default()
-        };
-        job.append(&ch.to_string(), 0.0, format);
+        let is_committed = i < committed;
+        if has_run && is_committed != run_committed {
+            push_run(
+                &mut job,
+                &mut run,
+                egui::Color32::TRANSPARENT,
+                if run_committed { &font } else { &composing_font },
+                line_h,
+            );
+        }
+        run_committed = is_committed;
+        has_run = true;
+        run.push(ch);
     }
+    push_run(
+        &mut job,
+        &mut run,
+        egui::Color32::TRANSPARENT,
+        if run_committed { &font } else { &composing_font },
+        line_h,
+    );
     job.wrap.max_width = wrap_w;
     job.wrap.break_anywhere = true;
     job
-}
-
-/// 在每行末尾画出换行符标记（↵），只画落在可见区域内的行尾。
-fn draw_newline_marks(
-    painter: &egui::Painter,
-    galley: &egui::text::Galley,
-    target: &[char],
-    font_id: &FontId,
-    color: egui::Color32,
-    content_min: egui::Pos2,
-    viewport: egui::Rect,
-) {
-    let font = egui::FontId::new((font_id.size * 0.5).max(8.0), font_id.family.clone());
-    for (i, ch) in target.iter().enumerate() {
-        if *ch != '\n' {
-            continue;
-        }
-        let here = galley.pos_from_cursor(egui::text::CCursor::new(i));
-        let pos = egui::pos2(
-            content_min.x + here.min.x + 2.0,
-            content_min.y + (here.min.y + here.max.y) * 0.5,
-        );
-        if !viewport.contains(pos) {
-            continue;
-        }
-        painter.text(pos, egui::Align2::LEFT_CENTER, "↵", font.clone(), color);
-    }
-}
-
-/// 覆盖模式：错字所在的字格分上下两栏绘制——上方示例字（原字色），
-/// 下方实际输入的字（红色），字号都缩小，避免用红色覆盖示例原文。
-fn draw_wrong_cells(
-    ui: &mut Ui,
-    galley: &egui::text::Galley,
-    view: &View,
-    font_id: &FontId,
-    compare_color: egui::Color32,
-    wrong: egui::Color32,
-    content_min: egui::Pos2,
-    viewport: egui::Rect,
-) {
-    let painter = ui.painter().with_clip_rect(viewport);
-    let small = egui::FontId::new((font_id.size * 0.52).max(9.0), font_id.family.clone());
-    // 上栏示例字比下栏错字大 4px，便于看清该输的是什么。
-    let example_font = egui::FontId::new(small.size + 4.0, font_id.family.clone());
-    for (i, ch) in view.input.iter().enumerate() {
-        if view.states.get(i) != Some(&CharState::Wrong) {
-            continue;
-        }
-        let Some(example) = view.target.get(i) else {
-            continue;
-        };
-        // 位于折行行首的字符，其索引同时是上一行行尾的游标位置；
-        // 必须 prefer_next_row 才会落到本行行首（段落换行符不受影响，仍留在本行行尾）。
-        let mut start_cursor = egui::text::CCursor::new(i);
-        start_cursor.prefer_next_row = true;
-        let here = galley.pos_from_cursor(start_cursor);
-        let next = galley.pos_from_cursor(egui::text::CCursor::new(i + 1));
-        let x0 = content_min.x + here.min.x;
-        let mut x1 = content_min.x + next.min.x;
-        // 换行符等没有可见字格（或跨度落在下一行）时，退回用光标位置 + 一个字宽，
-        // 保证打错的字仍然显示出来，而不是留下一个空白格。
-        if (next.min.y - here.min.y).abs() > 0.5 || x1 - x0 < 1.0 {
-            x1 = x0 + font_id.size * 0.9;
-        }
-        let top = content_min.y + here.min.y;
-        let bottom = content_min.y + here.max.y;
-        let mid = (top + bottom) * 0.5;
-        let cx = (x0 + x1) * 0.5;
-        painter.text(
-            egui::pos2(cx, (top + mid) * 0.5),
-            egui::Align2::CENTER_CENTER,
-            visible_mark(*example),
-            example_font.clone(),
-            compare_color,
-        );
-        painter.text(
-            egui::pos2(cx, (mid + bottom) * 0.5),
-            egui::Align2::CENTER_CENTER,
-            visible_mark(*ch),
-            small.clone(),
-            wrong,
-        );
-    }
 }
 
 /// 字格内可见化：空格显示为 ␣、换行显示为 ↵（与示例区的标记一致），
@@ -1857,6 +2323,8 @@ fn draw_metrics_table(
                                 }
                                 if let Some(c) = &cells {
                                     egui::Popup::context_menu(&resp).show(|ui| {
+                                        crate::ui::chrome::apply_flat_menu_palette(ui);
+                                        apply_menu_scrollbar_colors(ui);
                                         if ui.button("复制").clicked() {
                                             ctx.copy_text(format!("{num}\t{}", c.join("\t")));
                                             ui.close();
@@ -1978,15 +2446,11 @@ fn draw_status_bar(ui: &mut Ui, view: &View, app: &mut TypingApp) -> bool {
             },
         );
         let fill = if view.cond_met {
-            if resp.hovered() {
-                egui::Color32::from_rgb(0x52, 0x88, 0xD6)
-            } else {
-                egui::Color32::from_rgb(0x5E, 0x93, 0xE0)
-            }
+            crate::ui::chrome::ACCENT
         } else if resp.hovered() {
-            egui::Color32::from_rgb(0xC4, 0xC6, 0xCC)
+            crate::ui::chrome::CAPSULE_HOVER
         } else {
-            egui::Color32::from_rgb(0xD8, 0xD9, 0xDE)
+            crate::ui::chrome::CAPSULE_TRACK
         };
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same((size.y * 0.5) as u8), fill);
@@ -1995,6 +2459,7 @@ fn draw_status_bar(ui: &mut Ui, view: &View, app: &mut TypingApp) -> bool {
         ui.painter().galley(text_pos, galley, text_color);
         // 右击速度胶囊：弹出“成绩查询”菜单（与 F6 一致，查看全部历史记录）。
         egui::Popup::context_menu(&resp).show(|ui| {
+            crate::ui::chrome::apply_flat_menu_palette(ui);
             apply_menu_scrollbar_colors(ui);
             if ui.button("成绩查询(F6)").clicked() {
                 app.open_history();
@@ -2059,7 +2524,7 @@ fn draw_resume_capsule(ui: &mut Ui, app: &mut TypingApp) {
         None => return,
     };
     let text = "继续上次进度";
-    let text_color = egui::Color32::WHITE;
+    let text_color = egui::Color32::BLACK;
     let font = egui::FontId::proportional(11.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, text_color));
     let size = egui::vec2(galley.size().x + 12.0, STATUS_PILL_H);
@@ -2067,12 +2532,8 @@ fn draw_resume_capsule(ui: &mut Ui, app: &mut TypingApp) {
     let resp = resp
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
-    // 动作按钮：淡蓝底白字（与满足换段条件时的速度胶囊同一配色）。
-    let fill = if resp.hovered() {
-        egui::Color32::from_rgb(0x52, 0x88, 0xD6)
-    } else {
-        egui::Color32::from_rgb(0x5E, 0x93, 0xE0)
-    };
+    // 动作按钮：琥珀橙底黑字，突出显示。
+    let fill = egui::Color32::from_rgb(0xE6, 0x7E, 0x00);
     ui.painter()
         .rect_filled(rect, egui::CornerRadius::same((size.y * 0.5) as u8), fill);
     // 与其它胶囊一致：按字形墨迹包围盒垂直居中。
@@ -2101,9 +2562,9 @@ fn draw_segment_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View) {
         .on_hover_text("选择段");
     let radius = egui::CornerRadius::same((size.y * 0.5) as u8);
     let fill = if resp.hovered() {
-        egui::Color32::from_rgb(0xC4, 0xC6, 0xCC)
+        crate::ui::chrome::CAPSULE_HOVER
     } else {
-        egui::Color32::from_rgb(0xD8, 0xD9, 0xDE)
+        crate::ui::chrome::CAPSULE_TRACK
     };
     ui.painter().rect_filled(rect, radius, fill);
     let text_pos = capsule_galley_pos(rect, &galley, &text);
@@ -2113,6 +2574,7 @@ fn draw_segment_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View) {
     egui::Popup::menu(&resp)
         .align(egui::RectAlign::TOP_START)
         .show(|ui| {
+            crate::ui::chrome::apply_menu_palette(ui);
             apply_menu_scrollbar_colors(ui);
             // 窗口矮时限高滚动，避免面板被窗口边缘裁掉。
             egui::ScrollArea::vertical()
@@ -2168,9 +2630,9 @@ fn status_capsule(
         .on_hover_text(tip);
     let radius = egui::CornerRadius::same((size.y * 0.5) as u8);
     let fill = if resp.hovered() {
-        egui::Color32::from_rgb(0xC4, 0xC6, 0xCC)
+        crate::ui::chrome::CAPSULE_HOVER
     } else {
-        egui::Color32::from_rgb(0xD8, 0xD9, 0xDE)
+        crate::ui::chrome::CAPSULE_TRACK
     };
     ui.painter().rect_filled(rect, radius, fill);
     // 与速度胶囊一致：按字形墨迹包围盒垂直居中。
@@ -2200,6 +2662,7 @@ fn draw_count_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, r
         .show(|ui| {
             shown = true;
             ui.set_min_width(152.0);
+            crate::ui::chrome::apply_menu_palette(ui);
             apply_menu_scrollbar_colors(ui);
             // 窗口矮时限高滚动，避免面板被窗口边缘裁掉。
             egui::ScrollArea::vertical()
@@ -2254,6 +2717,7 @@ fn draw_rows_capsule(ui: &mut Ui, app: &mut TypingApp, view: &View, top: f32, ri
         .show(|ui| {
             shown = true;
             ui.set_min_width(152.0);
+            crate::ui::chrome::apply_menu_palette(ui);
             apply_menu_scrollbar_colors(ui);
             // 窗口矮时限高滚动，避免面板被窗口边缘裁掉。
             egui::ScrollArea::vertical()
@@ -2312,7 +2776,7 @@ fn layout_stepper(
     ui.painter().rect_filled(
         rect,
         egui::CornerRadius::same((pill.y * 0.5) as u8),
-        egui::Color32::from_rgb(0xE2, 0xE5, 0xEB),
+        crate::ui::chrome::CAPSULE_TRACK,
     );
     let mut inner = ui.new_child(
         egui::UiBuilder::new()
@@ -2684,18 +3148,20 @@ mod tests {
         out.textures_delta.clear();
         let font = egui::FontId::proportional(20.0);
         let measure = |text: &str, wrap_w: f32| {
-            let states = vec![crate::model::session::CharState::Correct; text.chars().count()];
-            let job = super::build_overlay_job(
-                text,
+            let chars: Vec<char> = text.chars().collect();
+            let states = vec![crate::model::session::CharState::Correct; chars.len()];
+            let mut job = super::build_overlay_job(
+                &chars,
+                0,
                 &states,
                 crate::model::session::Mode::Follow,
                 &font,
                 egui::Color32::WHITE,
                 egui::Color32::GRAY,
-                text.chars().count(),
-                wrap_w,
+                chars.len(),
                 24.0,
             );
+            job.wrap.max_width = wrap_w;
             ctx.fonts_mut(|f| f.layout_job(job))
         };
         let probe = measure("mmmm", 1000.0);

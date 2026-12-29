@@ -1,6 +1,10 @@
 //! 打字会话：逐字比对、上屏缓冲、错字状态、计时。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 打字模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -61,10 +65,22 @@ pub enum CharState {
 /// 一个段落的打字会话。
 #[derive(Debug)]
 pub struct Session {
-    /// 目标文本（当前段）。
-    pub target: Vec<char>,
+    /// 会话唯一编号（用于渲染缓存失效，避免按文本内容比较）。
+    pub id: u64,
+    /// 目标文本（当前段）。多个视图共享同一份字符数据，不再每帧克隆。
+    pub target: Arc<Vec<char>>,
+    /// 输入修订号：每次 feed 自增，盲打等随输入变化的显示据此失效缓存。
+    pub input_rev: u64,
     /// 用户上屏文本（来自 IME Commit 后的 TextEdit）。
     pub input: String,
+    /// 输入文本的字符数组（随 feed 重建，渲染直接共享）。
+    input_chars: Arc<Vec<char>>,
+    /// 逐字比对状态（随 feed 重建）。
+    states: Arc<Vec<CharState>>,
+    /// 已输入字数 / 正确字数 / 错误字数（随 feed 缓存）。
+    input_count: usize,
+    correct_count: usize,
+    wrong_count: usize,
     pub mode: Mode,
     /// 段号（从 1 开始）。
     pub segment: usize,
@@ -84,10 +100,17 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(target: String, mode: Mode, segment: usize, total_segments: usize) -> Self {
-        Self {
-            target: target.chars().collect(),
+    pub fn new(target: &str, mode: Mode, segment: usize, total_segments: usize) -> Self {
+        let mut session = Self {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            target: Arc::new(target.chars().collect()),
+            input_rev: 0,
             input: String::new(),
+            input_chars: Arc::new(Vec::new()),
+            states: Arc::new(Vec::new()),
+            input_count: 0,
+            correct_count: 0,
+            wrong_count: 0,
             mode,
             segment,
             total_segments,
@@ -97,7 +120,47 @@ impl Session {
             finished: false,
             stopped: false,
             last_input_at: None,
+        };
+        session.rebuild_cached();
+        session
+    }
+
+    /// 重建输入字符数组、逐字状态与计数（只在输入变化时调用一次）。
+    fn rebuild_cached(&mut self) {
+        let mut input_chars = Vec::with_capacity(self.input.len().min(self.target.len().max(8)));
+        let mut states = Vec::with_capacity(self.target.len());
+        let mut input = self.input.chars();
+        let mut correct = 0;
+        let mut wrong = 0;
+        let mut exhausted = false;
+        for target in self.target.iter() {
+            match input.next() {
+                Some(c) => {
+                    input_chars.push(c);
+                    if c == *target {
+                        correct += 1;
+                        states.push(CharState::Correct);
+                    } else {
+                        wrong += 1;
+                        states.push(CharState::Wrong);
+                    }
+                }
+                None => {
+                    states.push(if exhausted {
+                        CharState::Pending
+                    } else {
+                        CharState::Current
+                    });
+                    exhausted = true;
+                }
+            }
         }
+        input_chars.extend(input);
+        self.input_count = input_chars.len();
+        self.correct_count = correct;
+        self.wrong_count = wrong;
+        self.input_chars = Arc::new(input_chars);
+        self.states = Arc::new(states);
     }
 
     /// 开始计时（若尚未开始）。原版以首次按键为计时起点。
@@ -130,9 +193,7 @@ impl Session {
 
     /// 当前待输入的位置是否应输入 ASCII 字符（英文、数字、符号）。
     pub fn expects_ascii(&self) -> bool {
-        self.target
-            .get(self.input.chars().count())
-            .is_some_and(|ch| ch.is_ascii())
+        self.target.get(self.input_count).is_some_and(|ch| ch.is_ascii())
     }
 
     /// 记录一次输入活动（用于长时间无输入自动暂停）。
@@ -156,85 +217,52 @@ impl Session {
     }
 
     /// 喂入新的上屏文本。首次非空时启动计时。
-    pub fn feed(&mut self, text: String) {
+    pub fn feed(&mut self, text: &str) {
         if !text.is_empty() {
             self.ensure_started();
         }
         self.touch();
-        self.input = text;
+        self.input.clear();
+        self.input.push_str(text);
+        self.input_rev = self.input_rev.wrapping_add(1);
+        self.rebuild_cached();
         // 输入长度达到目标长度且逐字全对才算完成（跟打/盲打）。
         // 最后一个字打错时不判定完成，改对后才完成。
         self.finished = self.mode != Mode::Free
             && !self.target.is_empty()
-            && self.input_count() >= self.target.len()
-            && self.counts().1 == 0;
+            && self.input_count >= self.target.len()
+            && self.wrong_count == 0;
         if self.finished && self.pause_start.is_some() && !self.stopped {
             self.toggle_pause();
         }
     }
 
     /// 逐字比对状态，同时返回（正确字数, 错误字数）。
-    /// 一次遍历同时得到状态表与统计，避免每帧对输入重复扫描。
-    pub fn char_states_with_counts(&self) -> (Vec<CharState>, (usize, usize)) {
-        let mut states = Vec::with_capacity(self.target.len());
-        let mut input = self.input.chars();
-        let mut correct = 0;
-        let mut wrong = 0;
-        let mut exhausted = false;
-        for target in &self.target {
-            match input.next() {
-                Some(c) => {
-                    if c == *target {
-                        correct += 1;
-                        states.push(CharState::Correct);
-                    } else {
-                        wrong += 1;
-                        states.push(CharState::Wrong);
-                    }
-                }
-                None => {
-                    states.push(if exhausted {
-                        CharState::Pending
-                    } else {
-                        CharState::Current
-                    });
-                    exhausted = true;
-                }
-            }
-        }
-        (states, (correct, wrong))
+    /// 状态与计数都在 feed 时缓存，这里只共享 Arc 与读取计数。
+    pub fn char_states_with_counts(&self) -> (Arc<Vec<CharState>>, (usize, usize)) {
+        (self.states.clone(), (self.correct_count, self.wrong_count))
+    }
+
+    /// 输入字符数组（共享）。
+    pub fn input_chars(&self) -> Arc<Vec<char>> {
+        self.input_chars.clone()
     }
 
     /// 当前待输入字（用于字根提示）。输入已满返回 None。
     pub fn current_char(&self) -> Option<char> {
-        let idx = self.input.chars().count();
-        self.target.get(idx).copied()
-    }
-
-    /// 已输入部分的正确 / 错误字数（一次遍历，不构建状态表）。
-    pub fn counts(&self) -> (usize, usize) {
-        let mut correct = 0;
-        let mut wrong = 0;
-        for (c, t) in self.input.chars().zip(self.target.iter()) {
-            if c == *t {
-                correct += 1;
-            } else {
-                wrong += 1;
-            }
-        }
-        (correct, wrong)
+        self.target.get(self.input_count).copied()
     }
 
     pub fn correct_count(&self) -> usize {
-        self.counts().0
+        self.correct_count
     }
 
     pub fn wrong_count(&self) -> usize {
-        self.counts().1
+        self.wrong_count
     }
 
     pub fn input_count(&self) -> usize {
-        self.input.chars().count()
+        self.input_count
     }
 
     pub fn toggle_pause(&mut self) {
@@ -292,9 +320,9 @@ mod tests {
 
     #[test]
     fn char_states_compare() {
-        let mut s = Session::new("abc".into(), Mode::Follow, 1, 1);
+        let mut s = Session::new("abc", Mode::Follow, 1, 1);
         assert_eq!(s.char_states_with_counts().0[0], CharState::Current);
-        s.feed("aX".into());
+        s.feed("aX");
         let (states, counts) = s.char_states_with_counts();
         assert_eq!(states[0], CharState::Correct);
         assert_eq!(states[1], CharState::Wrong);
@@ -305,44 +333,44 @@ mod tests {
 
     #[test]
     fn expects_ascii_tracks_target_char() {
-        let mut s = Session::new("F1中".into(), Mode::Follow, 1, 1);
+        let mut s = Session::new("F1中", Mode::Follow, 1, 1);
         assert!(s.expects_ascii());
-        s.feed("F".into());
+        s.feed("F");
         assert!(s.expects_ascii());
-        s.feed("F1".into());
+        s.feed("F1");
         assert!(!s.expects_ascii());
-        s.feed("F1中".into());
+        s.feed("F1中");
         assert!(!s.expects_ascii());
     }
 
     #[test]
     fn finish_when_input_reaches_target() {
-        let mut s = Session::new("ab".into(), Mode::Follow, 1, 1);
-        s.feed("ab".into());
+        let mut s = Session::new("ab", Mode::Follow, 1, 1);
+        s.feed("ab");
         assert!(s.finished);
     }
 
     #[test]
     fn last_char_wrong_not_finished() {
-        let mut s = Session::new("ab".into(), Mode::Follow, 1, 1);
-        s.feed("aX".into());
+        let mut s = Session::new("ab", Mode::Follow, 1, 1);
+        s.feed("aX");
         assert!(!s.finished);
         // 改对最后一个字后才完成。
-        s.feed("ab".into());
+        s.feed("ab");
         assert!(s.finished);
     }
 
     #[test]
     fn free_mode_never_auto_finishes() {
-        let mut s = Session::new("ab".into(), Mode::Free, 1, 1);
-        s.feed("abxyz".into());
+        let mut s = Session::new("ab", Mode::Free, 1, 1);
+        s.feed("abxyz");
         assert!(!s.finished);
     }
 
     #[test]
     fn stop_freezes_timer_without_finishing() {
-        let mut s = Session::new("ab".into(), Mode::Follow, 1, 1);
-        s.feed("a".into());
+        let mut s = Session::new("ab", Mode::Follow, 1, 1);
+        s.feed("a");
         s.stop();
         assert!(s.stopped);
         // 结束后计时冻结（等价于暂停），但不触发完成流程。
@@ -352,29 +380,29 @@ mod tests {
 
     #[test]
     fn char_states_marks_current_and_pending() {
-        let mut s = Session::new("abc".into(), Mode::Follow, 1, 1);
+        let mut s = Session::new("abc", Mode::Follow, 1, 1);
         // 未输入：第一个字为当前字，其余待输入。
         assert_eq!(
-            s.char_states_with_counts().0,
-            vec![CharState::Current, CharState::Pending, CharState::Pending]
+            s.char_states_with_counts().0.as_slice(),
+            &[CharState::Current, CharState::Pending, CharState::Pending]
         );
         // 输入一个对、一个错：当前字顺延到最后一位。
-        s.feed("ax".into());
+        s.feed("ax");
         let (states, counts) = s.char_states_with_counts();
         assert_eq!(
-            states,
-            vec![CharState::Correct, CharState::Wrong, CharState::Current]
+            states.as_slice(),
+            &[CharState::Correct, CharState::Wrong, CharState::Current]
         );
         assert_eq!(counts, (1, 1));
-        assert_eq!(s.counts(), (1, 1));
+        assert_eq!(s.char_states_with_counts().1, (1, 1));
         assert_eq!(s.correct_count(), 1);
         assert_eq!(s.wrong_count(), 1);
     }
 
     #[test]
     fn auto_pause_after_idle() {
-        let mut s = Session::new("ab".into(), Mode::Follow, 1, 1);
-        s.feed("a".into());
+        let mut s = Session::new("ab", Mode::Follow, 1, 1);
+        s.feed("a");
         let idle = Duration::from_secs(10);
         // 未到 10 秒不暂停。
         assert!(!s.auto_pause_if_idle(Instant::now() + Duration::from_secs(3), idle));
@@ -388,8 +416,8 @@ mod tests {
 
     #[test]
     fn restore_elapsed_keeps_elapsed_and_pauses() {
-        let mut s = Session::new("abc".into(), Mode::Follow, 1, 1);
-        s.feed("a".into());
+        let mut s = Session::new("abc", Mode::Follow, 1, 1);
+        s.feed("a");
         s.restore_elapsed(Duration::from_secs(30));
         assert!(s.has_started());
         assert!(s.is_paused());
@@ -405,8 +433,8 @@ mod tests {
 
     #[test]
     fn typing_resumes_from_stopped() {
-        let mut s = Session::new("ab".into(), Mode::Follow, 1, 1);
-        s.feed("a".into());
+        let mut s = Session::new("ab", Mode::Follow, 1, 1);
+        s.feed("a");
         s.stop();
         assert!(s.stopped && s.is_paused());
         // 停止后在输入栏按键：回到开始状态并继续计时。

@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::dict::loader::base_dir;
-use crate::dict::WubiScheme;
 use crate::model::SessionMetrics;
 
 fn history_path() -> PathBuf {
@@ -106,11 +105,6 @@ fn record_from_values(values: &[serde_json::Value]) -> HistoryRecord {
     }
 }
 
-/// 成绩方案名：与发文界面下拉保持一致（五笔86 / 五笔98 / 五笔06）。
-pub fn scheme_label(scheme: WubiScheme) -> &'static str {
-    scheme.label()
-}
-
 /// 本地时间 "YYYY-MM-DD HH:MM:SS"。
 #[cfg(windows)]
 pub fn now_string() -> String {
@@ -161,7 +155,7 @@ fn opt_num(v: Option<f64>) -> String {
 /// 组装一行历史记录（不含结尾换行）。写成 JSON 数组，省掉键名。
 pub fn format_line(
     time: &str,
-    scheme: WubiScheme,
+    scheme: &str,
     file: &str,
     segment: usize,
     m: &SessionMetrics,
@@ -175,7 +169,7 @@ pub fn format_line(
             "{},{},{}]"
         ),
         json_escape(time),
-        json_escape(scheme_label(scheme)),
+        json_escape(scheme),
         json_escape(m.mode.label()),
         json_escape(file),
         segment,
@@ -200,14 +194,14 @@ pub fn format_line(
 /// 由一段成绩构造查询记录（不写文件，供主窗口记录栏双击打开成绩查询时展示本轮成绩）。
 pub fn to_record(
     time: &str,
-    scheme: WubiScheme,
+    scheme: &str,
     file: &str,
     segment: usize,
     m: &SessionMetrics,
 ) -> HistoryRecord {
     HistoryRecord {
         time: time.to_owned(),
-        scheme: scheme_label(scheme).to_owned(),
+        scheme: scheme.to_owned(),
         mode: m.mode.label().to_owned(),
         file: file.to_owned(),
         segment,
@@ -232,7 +226,7 @@ pub fn to_record(
 /// 按给定时间追加一条成绩到 history.jsonl（时间由调用方生成，保证与界面记录同一时刻）。
 pub fn append_record(
     time: &str,
-    scheme: WubiScheme,
+    scheme: &str,
     file: &str,
     segment: usize,
     metrics: &SessionMetrics,
@@ -299,7 +293,7 @@ mod tests {
         m.speed = 123.456;
         m.correct_count = 20;
         m.char_count = 20;
-        let line = format_line("2026-12-19 15:20:30", WubiScheme::Wubi86, "二级简码.txt", 3, &m);
+        let line = format_line("2026-12-19 15:20:30", "五笔86", "二级简码.txt", 3, &m);
         assert!(
             line.starts_with("[\"2026-12-19 15:20:30\",\"五笔86\",\"跟打\",\"二级简码.txt\",3,"),
             "{line}"
@@ -320,7 +314,7 @@ mod tests {
         ] {
             let mut m = SessionMetrics::default();
             m.mode = mode;
-            let line = format_line("2026-12-19 10:00:00", WubiScheme::Wubi86, "a.txt", 1, &m);
+            let line = format_line("2026-12-19 10:00:00", "五笔86", "a.txt", 1, &m);
             let r = parse_line(&line).unwrap();
             assert_eq!(r.mode, label, "{line}");
         }
@@ -362,7 +356,7 @@ mod tests {
         m.char_count = 10;
         let line = format_line(
             "2026-12-19 15:35:28",
-            WubiScheme::Wubi86,
+            "五笔86",
             "常用单字前五百.txt",
             1,
             &m,
@@ -382,22 +376,15 @@ mod tests {
     fn format_line_writes_key_accuracy_or_null() {
         let mut m = SessionMetrics::default();
         m.key_accuracy = Some(93.75);
-        let line = format_line("2026-12-19 15:35:28", WubiScheme::Wubi86, "a.txt", 1, &m);
+        let line = format_line("2026-12-19 15:35:28", "五笔86", "a.txt", 1, &m);
         assert!(line.ends_with(",93.75]"), "{line}");
         assert_eq!(parse_line(&line).unwrap().key_accuracy, Some(93.75));
 
         // 零按键（如粘贴上屏）写 null，读回 None，而不是混淆成 0%。
         m.key_accuracy = None;
-        let line = format_line("2026-12-19 15:35:28", WubiScheme::Wubi86, "a.txt", 1, &m);
+        let line = format_line("2026-12-19 15:35:28", "五笔86", "a.txt", 1, &m);
         assert!(line.ends_with(",null]"), "{line}");
         assert_eq!(parse_line(&line).unwrap().key_accuracy, None);
-    }
-
-    #[test]
-    fn scheme_labels() {
-        assert_eq!(scheme_label(WubiScheme::Wubi86), "五笔86");
-        assert_eq!(scheme_label(WubiScheme::Wubi98), "五笔98");
-        assert_eq!(scheme_label(WubiScheme::Wubi06), "五笔06");
     }
 
     #[test]
@@ -421,9 +408,9 @@ mod tests {
         let mut m = SessionMetrics::default();
         m.speed = 1.0;
         let lines = [
-            format_line("2026-12-18 10:00:00", WubiScheme::Wubi86, "a.txt", 1, &m),
-            format_line("2026-12-19 10:00:00", WubiScheme::Wubi86, "a.txt", 2, &m),
-            format_line("2026-12-20 10:00:00", WubiScheme::Wubi86, "a.txt", 3, &m),
+            format_line("2026-12-18 10:00:00", "五笔86", "a.txt", 1, &m),
+            format_line("2026-12-19 10:00:00", "五笔86", "a.txt", 2, &m),
+            format_line("2026-12-20 10:00:00", "五笔86", "a.txt", 3, &m),
             "{broken".to_owned(),
         ];
         let text = format!("{}\n", lines.join("\n"));
