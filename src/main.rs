@@ -9,6 +9,10 @@ mod dict;
 mod input;
 mod model;
 mod store;
+// 移植自 typeset-rs 的排版核心：保留原始完整算法以便后续启用更多排版功能，
+// 目前发文窗口只调用其中的标点转换，因此允许未使用的上游 API。
+#[allow(dead_code)]
+mod typeset;
 mod ui;
 mod win_edge;
 

@@ -17,8 +17,8 @@ fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("typing_trainer_push")
 }
 
-/// 符号（标点）处理下拉选项。
-pub const SYMBOL_MODES: [&str; 4] = ["不处理", "转全角", "转半角", "去除"];
+/// 符号（标点）处理下拉选项：1/2 由 typeset-rs 按语言转换中英文标点。
+pub const SYMBOL_MODES: [&str; 4] = ["不处理", "转中文", "转英文", "去除"];
 /// 换行处理下拉选项。
 pub const NEWLINE_MODES: [&str; 3] = ["不处理", "去重复", "去除"];
 /// 英文（字母）全半角下拉选项。
@@ -1484,40 +1484,142 @@ fn paint_check_box(painter: &egui::Painter, box_rect: Rect, checked: bool) {
 #[cfg(test)]
 pub(crate) fn apply_symbols(text: &mut String, mode: usize) {
     match mode {
-        // 转全角：ASCII 符号 → Unicode 全角形式（U+FF01..U+FF5E）。
-        1 => {
-            *text = text
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_punctuation() {
-                        char::from_u32(c as u32 + 0xFEE0).unwrap_or(c)
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-        }
-        // 转半角：Unicode 全角符号（U+FF01..U+FF5E）→ ASCII 对应符号。
-        2 => {
-            *text = text
-                .chars()
-                .map(|c| {
-                    let cp = c as u32;
-                    if (0xFF01..=0xFF5E).contains(&cp) {
-                        let a = char::from_u32(cp - 0xFEE0).unwrap_or(c);
-                        if a.is_ascii_punctuation() {
-                            return a;
-                        }
-                    }
-                    c
-                })
-                .collect();
-        }
-        3 => {
-            text.retain(|c| !is_punctuation(c));
-        }
+        1 => *text = convert_symbols_with_protection(text, crate::typeset::ForceLang::Zh),
+        2 => *text = convert_symbols_with_protection(text, crate::typeset::ForceLang::En),
+        3 => text.retain(|c| !is_punctuation(c)),
         _ => {}
     }
+}
+
+/// 用 typeset-rs 转换标点为指定语言风格，保留空白、换行、字母/数字全半角；
+/// 围栏代码块、行内代码与 URL 原样跳过。
+pub(crate) fn convert_symbols_with_protection(src: &str, force: crate::typeset::ForceLang) -> String {
+    let ts = crate::typeset::Typesetter {
+        force_lang: force,
+        zh_period: "free".to_string(),
+        zh_quote: "free".to_string(),
+        ..Default::default()
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut in_fence = false;
+    for chunk in src.split_inclusive('\n') {
+        let (line, lf) = match chunk.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (chunk, ""),
+        };
+        let (line, cr) = match line.strip_suffix('\r') {
+            Some(body) => (body, "\r"),
+            None => (line, ""),
+        };
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if in_fence {
+            out.push_str(line);
+        } else {
+            out.push_str(&convert_line_with_protection(&ts, line));
+        }
+        out.push_str(cr);
+        out.push_str(lf);
+    }
+    out
+}
+
+fn convert_line_with_protection(ts: &crate::typeset::Typesetter, line: &str) -> String {
+    if line.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut protected = vec![false; line.len()];
+
+    // 行内代码：`...`（未闭合则到行尾）。
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].1 == '`' {
+            let start = chars[i].0;
+            let mut end = start + 1;
+            let mut j = i + 1;
+            while j < chars.len() {
+                end = chars[j].0 + chars[j].1.len_utf8();
+                if chars[j].1 == '`' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            if j <= chars.len() {
+                for b in start..end {
+                    protected[b] = true;
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // URL：http://、https://、www.，遇到空白或常见标点终止。
+    let lower = line.to_ascii_lowercase();
+    for &(byte_idx, _) in &chars {
+        if protected[byte_idx] {
+            continue;
+        }
+        let rest = &lower[byte_idx..];
+        if !(rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.")) {
+            continue;
+        }
+        let mut end = byte_idx;
+        for (off, ch) in rest.char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '，' | '。' | '！' | '？' | '；' | '：' | '（' | '）' | '【' | '】'
+                        | '《' | '》' | '、' | '“' | '”' | '‘' | '’' | '…' | '—' | '～'
+                        | '·' | '"' | '\'' | ')' | ']' | '}'
+                )
+            {
+                break;
+            }
+            end = byte_idx + off + ch.len_utf8();
+        }
+        for b in byte_idx..end {
+            protected[b] = true;
+        }
+    }
+
+    let mut out = String::with_capacity(line.len());
+    let mut seg_start = 0;
+    let mut idx = 0;
+    let mut context_char: Option<char> = None;
+    while idx <= protected.len() {
+        let is_protected = idx < protected.len() && protected[idx];
+        let prev_protected = seg_start < protected.len() && protected[seg_start];
+        if idx == protected.len() || is_protected != prev_protected {
+            let seg = &line[seg_start..idx];
+            if prev_protected {
+                out.push_str(seg);
+            } else {
+                // 借用前一段最后一个字符提供语境（如 URL 后的中文逗号），
+                // 转换后丢弃这个临时前缀。
+                let input = match context_char {
+                    Some(c) => format!("{c}{seg}"),
+                    None => seg.to_owned(),
+                };
+                let converted = ts.convert_symbols(&input);
+                let skip = if context_char.is_some() {
+                    converted.chars().next().map_or(0, |c| c.len_utf8())
+                } else {
+                    0
+                };
+                out.push_str(&converted[skip..]);
+            }
+            context_char = seg.chars().last();
+            seg_start = idx;
+        }
+        idx += 1;
+    }
+    out
 }
 
 /// 发文格式处理选项（预览与正式发文共用）。
@@ -1563,31 +1665,19 @@ pub(crate) fn transform_text(raw: &str, opts: &FormatOptions) -> String {
     }
 }
 
-/// 在 NFKC 之后按“空格 → 换行 → 符号 → 英文 → 数字”的顺序单遍完成其余转换：
-/// 只分配一次结果字符串，不再每个选项各复制一遍全文。
+/// 在 NFKC 之后按“空格 → 换行 → 符号 → 英文 → 数字”的顺序完成其余转换：
+/// 符号转中文/英文由 typeset-rs 逐行处理并保留空白，其余转换单遍完成。
 fn apply_format_transforms(src: &str, opts: &FormatOptions) -> String {
+    let stage1 = apply_space_newline(src, opts);
+    let stage2 = match opts.symbol_mode {
+        1 => convert_symbols_with_protection(&stage1, crate::typeset::ForceLang::Zh),
+        2 => convert_symbols_with_protection(&stage1, crate::typeset::ForceLang::En),
+        _ => stage1,
+    };
+
     fn map_char(mut c: char, opts: &FormatOptions) -> Option<char> {
-        match opts.symbol_mode {
-            1 => {
-                if c.is_ascii_punctuation() {
-                    c = char::from_u32(c as u32 + 0xFEE0).unwrap_or(c);
-                }
-            }
-            2 => {
-                let cp = c as u32;
-                if (0xFF01..=0xFF5E).contains(&cp) {
-                    let a = char::from_u32(cp - 0xFEE0).unwrap_or(c);
-                    if a.is_ascii_punctuation() {
-                        c = a;
-                    }
-                }
-            }
-            3 => {
-                if is_punctuation(c) {
-                    return None;
-                }
-            }
-            _ => {}
+        if opts.symbol_mode == 3 && is_punctuation(c) {
+            return None;
         }
         match opts.letter_mode {
             1 => {
@@ -1620,6 +1710,17 @@ fn apply_format_transforms(src: &str, opts: &FormatOptions) -> String {
         Some(c)
     }
 
+    let mut out = String::with_capacity(stage2.len());
+    for c in stage2.chars() {
+        if let Some(c) = map_char(c, opts) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 空格与换行处理（空格“去除”同时删掉所有空白含换行）。
+fn apply_space_newline(src: &str, opts: &FormatOptions) -> String {
     let map_space = |c: char| match opts.space_mode {
         1 if c == ' ' => '\u{3000}',
         2 if c == '\u{3000}' => ' ',
@@ -1627,14 +1728,10 @@ fn apply_format_transforms(src: &str, opts: &FormatOptions) -> String {
     };
 
     let mut out = String::with_capacity(src.len());
-    // 空格“去除”先于换行处理，会把换行一并删掉，之后无需再做换行处理。
     if opts.space_mode == 3 {
         for c in src.chars() {
-            if c.is_whitespace() {
-                continue;
-            }
-            if let Some(c) = map_char(map_space(c), opts) {
-                out.push(c);
+            if !c.is_whitespace() {
+                out.push(map_space(c));
             }
         }
         return out;
@@ -1666,9 +1763,7 @@ fn apply_format_transforms(src: &str, opts: &FormatOptions) -> String {
             }
             _ => {}
         }
-        if let Some(c) = map_char(c, opts) {
-            out.push(c);
-        }
+        out.push(c);
     }
     out
 }
@@ -1839,19 +1934,30 @@ mod tests {
     }
 
     #[test]
-    fn fullwidth_symbols_use_strict_forms() {
-        let mut s = "a,b.c!d?e:f;g(h)i[j]k~l".to_owned();
+    fn symbol_language_conversion_uses_typeset_rules() {
+        // 转中文：句末标点与成对括号转中文，保留空白与其它字符。
+        let mut s = "你好, 世界! 用 Rust(test) 写...\n".to_owned();
         apply_symbols(&mut s, 1);
-        assert_eq!(s, "a，b．c！d？e：f；g（h）i［j］k～l");
+        assert_eq!(s, "你好， 世界！ 用 Rust（test） 写……\n");
+        // 转英文：中文标点与括号转英文。
         apply_symbols(&mut s, 2);
-        assert_eq!(s, "a,b.c!d?e:f;g(h)i[j]k~l");
-        // 。、“”《》… 等不是全角形式，保持不变。
-        let mut s = "你好。世界、“引号”《书名》——省略…".to_owned();
-        let raw = s.clone();
-        apply_symbols(&mut s, 1);
-        assert_eq!(s, raw);
+        assert_eq!(s, "你好, 世界! 用 Rust(test) 写...\n");
+        // 全角字母数字、书名号等不受标点转换影响。
+        let mut s = "你好，“引号”《书名》ＡＢ１２。".to_owned();
         apply_symbols(&mut s, 2);
-        assert_eq!(s, raw);
+        assert_eq!(s, "你好,\"引号\"《书名》ＡＢ１２.");
+    }
+
+    #[test]
+    fn symbol_conversion_protects_code_and_urls() {
+        let raw = "见 https://example.com/a?b=1, 还有 `a, b!` 和\n```\nfoo, bar!\n```\n结束, 谢谢!";
+        let zh = transform_text(raw, &FormatOptions { symbol_mode: 1, ..Default::default() });
+        assert_eq!(
+            zh,
+            "见 https://example.com/a?b=1, 还有 `a, b!` 和\n```\nfoo, bar!\n```\n结束， 谢谢！"
+        );
+        let en = transform_text("你好，见 https://a.com/x?y=1，还有 `甲，乙。`", &FormatOptions { symbol_mode: 2, ..Default::default() });
+        assert_eq!(en, "你好,见 https://a.com/x?y=1,还有 `甲，乙。`");
     }
 
     #[test]

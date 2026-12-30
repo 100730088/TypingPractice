@@ -197,7 +197,7 @@ pub struct Config {
     /// 未达条件时的处理方式。
     #[serde(default)]
     pub else_action: ElseAction,
-    /// 发文窗口“符号”下拉选中的方式（索引到 push::SYMBOL_MODES）。
+    /// 发文窗口“符号”下拉选中的方式（索引到 push::SYMBOL_MODES：转中文/转英文）。
     #[serde(default)]
     pub symbol_mode: usize,
     /// 发文窗口“NFKC”开关：统一换行/Tab/去 BOM 并做 NFKC 兼容字符折叠。
@@ -212,7 +212,7 @@ pub struct Config {
     /// 发文窗口“数字”下拉选中的方式（索引到 push::DIGIT_MODES）。
     #[serde(default)]
     pub digit_mode: usize,
-    /// 配置文件版本，用于旧配置语义迁移；当前为 1。
+    /// 配置文件版本，用于旧配置语义迁移；当前为 2。
     #[serde(default)]
     pub config_version: u32,
     /// 旧版“字符”下拉（已拆为英文/数字），仅用于迁移旧配置，不再写出。
@@ -321,7 +321,7 @@ impl Default for Config {
             newline_mode: 0,
             letter_mode: 0,
             digit_mode: 0,
-            config_version: 1,
+            config_version: 2,
             legacy_char_mode: None,
         }
     }
@@ -358,8 +358,8 @@ impl Config {
     }
 
     /// 旧配置迁移：
-    /// - “标点”下拉改名为“符号”且顺序变为 不处理/转全角/转半角/去除，
-    ///   旧值 1 = 转英文（现转半角）、2 = 转中文（现转全角）需要互换；
+    /// - 最早“标点”下拉（1 = 转英文、2 = 转中文）→ v1 改为 不处理/转全角/转半角/去除，
+    ///   需互换 1↔2；v2 改为 不处理/转中文/转英文/去除，编号与 v1 正好一致，无需再换；
     /// - 旧版“字符”下拉拆成英文/数字两个：旧值非零且新项都未设置时，两边同时沿用旧值。
     fn migrate_legacy(&mut self) {
         if self.config_version < 1 {
@@ -431,8 +431,9 @@ mod tests {
         let mut cfg: Config = toml::from_str("symbol_mode = 2\n").expect("旧配置应能解析");
         cfg.migrate_legacy();
         assert_eq!(cfg.symbol_mode, 1);
+        // v1 的 1=转全角、2=转半角 与 v2 的 1=转中文、2=转英文 编号一致，无需迁移。
         let cfg: Config =
-            toml::from_str("symbol_mode = 1\nconfig_version = 1\n").expect("新配置应能解析");
+            toml::from_str("symbol_mode = 1\nconfig_version = 1\n").expect("v1 配置应能解析");
         assert_eq!(cfg.symbol_mode, 1);
     }
 

@@ -13,12 +13,17 @@
 
 - 左侧列表：剪切板 + `文章/` 目录下的 `*.txt`，支持搜索过滤与双向滚动。
 - 右侧可编辑文本区，支持搜索并高亮匹配（原文与预览均可）；开始练习以转化后的文本为准。
-- 底部两行处理方式先记录选项，点击「分段练习 / 练习全文」时统一处理并去掉首尾空白：
+- 底部两行处理方式先记录选项，点击「分段练习 / 练习全文」时按「空格 → 换行 → 符号 → 英文 → 数字」
+  统一处理并去掉首尾空白：
   - 第一行：**NFKC标准化**开关（统一换行、Tab 转空格、去 BOM，并做 NFKC 兼容字符折叠）、
     空格（不处理 / 转全角 / 转半角 / 去除，去除会连同换行一起删掉）、
     换行（不处理 / 去重复 / 去除）；
-  - 第二行：符号（不处理 / 转全角 / 转半角 / 去除）、英文（不处理 / 转全角 / 转半角）、
-    数字（不处理 / 转全角 / 转半角）；全半角按严格 Unicode 映射，`。`、`“”`、`《》` 等不参与转换。
+  - 第二行：符号（不处理 / **转中文** / **转英文** / 去除）、英文（不处理 / 转全角 / 转半角）、
+    数字（不处理 / 转全角 / 转半角）。
+    符号转换基于 [typeset-rs](https://github.com/woct0rdho/typeset-rs)（MIT）的中英文标点排版算法：
+    将句末标点 `, . ? ! : ;` ↔ `，。？！：；`、成对括号 `()` ↔ `（）`、引号与省略号按目标语言转换，
+    保留空白、换行与字母数字全半角；围栏代码块、行内代码与 URL 原样跳过。
+    英文/数字全半角按严格 Unicode 映射，`。`、`“”`、`《》` 等不参与全半角转换。
 - 右侧原文/预览纵向胶囊：每次打开发文窗口默认选中「预览」，实时显示处理后的文本。
 - 可选：每段字数、乱序、打字模式（跟打 / 盲打 / 自由）、五笔方案（取提示设置中勾选「显示」的卡片，
   可自定义）、是否记录成绩。
@@ -202,13 +207,14 @@ Releases/
 （如 `字根编码/wubi86_spelling.txt`）。主要配置项：每段字数、乱序、NFKC、空格/换行/符号/英文/数字处理、
 记录成绩、模式、输入模式、方案卡片 key、字体与字号、各区域颜色、每行字数、示例/输入/记录行数、
 换段条件、置顶状态、提示卡片列表等。旧配置缺字段时按默认值补齐，
-旧版 `symbol_mode` 与 `char_mode` 会自动迁移到新语义。
+旧版 `symbol_mode` 与 `char_mode` 会自动迁移到新语义（`config_version = 2` 时
+`symbol_mode` 为 1=转中文、2=转英文、3=去除）。
 
 ## 仓库结构
 
 ```
 typing-trainer/
-├── src/              # 源码（app / model / dict / input / store / ui）
+├── src/              # 源码（app / model / dict / input / store / typeset / ui）
 ├── assets/           # 图标：app.ico、icon_256.rgba
 ├── Releases/         # 绿色发布目录（.gitignore 忽略，含 exe、配置、字根编码/、文章/）
 ├── build.rs          # 嵌入 exe 图标
@@ -225,7 +231,8 @@ typing-trainer/
 | `src/app.rs` | 应用状态机：发文 → 打字推进、热键分发、窗口/菜单、进度与成绩持久化 |
 | `src/model/session.rs` | 打字会话：逐字比对、上屏缓冲、计时与暂停 |
 | `src/model/metrics.rs` | 指标快照计算、换段条件指标与动作 |
-| `src/model/text.rs` | 文本分段、乱序、符号处理、剪切板读取 |
+| `src/model/text.rs` | 文本分段、乱序、NFKC 规范化、剪切板读取 |
+| `src/typeset.rs` | 移植自 typeset-rs（MIT）的中英文标点转换核心 |
 | `src/dict/loader.rs` | 码表解析、资源目录解析、理论码长 |
 | `src/dict/fonts.rs` | 字体注册与字体族选择 |
 | `src/input/keyboard_hook.rs` | Raw Input 事件采集、热键识别、按键统计 |
@@ -233,7 +240,7 @@ typing-trainer/
 | `src/store/history.rs` | `history.jsonl` 读写 |
 | `src/store/progress.rs` | `progress.toml` 进度读写 |
 | `src/ui/typing.rs` | 打字界面：示例框、输入框、记录表、状态栏 |
-| `src/ui/push.rs` | 发文窗口 |
+| `src/ui/push.rs` | 发文窗口与格式转换（全半角、空白、换行、代码/URL 保护） |
 | `src/ui/history.rs` | 成绩查询窗口（表格 + 图表） |
 | `src/ui/settings.rs` | 界面设置窗口 |
 | `src/ui/hint_settings.rs` | 提示设置窗口 |
@@ -251,3 +258,6 @@ typing-trainer/
 ## 许可证
 
 MIT License，Copyright (c) 2026 lyuchen，详见 [LICENSE](LICENSE)。
+
+`src/typeset.rs` 移植自 [typeset-rs](https://github.com/woct0rdho/typeset-rs)（MIT，Copyright (c) woct0rdho），
+已在其文件头保留原作者署名与许可说明。

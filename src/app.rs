@@ -19,6 +19,7 @@ use crate::ui::{push, settings, typing};
 
 /// 启动时的欢迎跟打文本（仿原软件"快捷键介绍"默认界面）。
 const WELCOME_TEXT: &str = "F1置顶 F2发文 F3重打 F4换段 F5乱序 F6成绩查询 F7显隐提示 F10开始/暂停 ESC最小化";
+const WELCOME_FILE: &str = "快捷键介绍";
 
 /// 标题栏字/编码/字根统一字号。
 const TITLE_HINT_FONT_SIZE: f32 = 13.0;
@@ -58,7 +59,7 @@ pub struct PushState {
     pub mode: Mode,
     /// 发文窗口选中的提示设置方案（HintCardCfg.key）。
     pub scheme: String,
-    /// 符号替换方式（索引到 push::SYMBOL_MODES）。
+    /// 符号（中英文标点）转换方式（索引到 push::SYMBOL_MODES）。
     pub symbol_mode: usize,
     /// 换段方式为“条件换段”：开启时打完一段按右侧条件处理。
     pub auto_rule_enabled: bool,
@@ -520,7 +521,7 @@ impl TypingApp {
             theory_code_length: 0.0,
             segments,
             segment_index: 0,
-            current_file: "快捷键介绍".to_owned(),
+            current_file: WELCOME_FILE.to_owned(),
             resume: crate::store::progress::Progress::load(),
             input_caret_to_end: false,
             typing_input: String::new(),
@@ -1341,8 +1342,16 @@ impl TypingApp {
         self.resize_pending = true;
     }
 
+    /// 当前是否为启动欢迎文本“快捷键介绍”（不作为文章保存进度）。
+    fn is_welcome_session(&self) -> bool {
+        self.current_file == WELCOME_FILE && self.push.selected == 0
+    }
+
     /// 立即把当前进度写盘（每段打完调用一次，异常退出也能从下一段继续）。
     fn write_progress(&self) {
+        if self.is_welcome_session() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -1367,6 +1376,9 @@ impl TypingApp {
     /// 关闭程序时记录当前进度；没有可继续的内容时删掉旧进度文件，
     /// 避免下次启动出现“已输入 0 字”的继续胶囊。
     fn save_progress(&self) {
+        if self.is_welcome_session() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -1464,7 +1476,9 @@ impl TypingApp {
             self.begin_segment();
             // 每段打完立刻落一次进度：中途被关掉 / 崩溃后也能从下一段继续。
             if was_last {
-                crate::store::progress::Progress::clear();
+                if !self.is_welcome_session() {
+                    crate::store::progress::Progress::clear();
+                }
             } else {
                 self.write_progress();
             }
